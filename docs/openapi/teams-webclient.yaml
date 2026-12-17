@@ -113,7 +113,7 @@ info:
     | search | `https://outlook.office.com/search/.default offline_access` | substrate people search |
     | Loki | `394866fc-eedb-4f01-8536-3ff84b16be2a/.default offline_access` | person card |
     | SharePoint | `https://<sharepoint host>/.default offline_access` | `download.aspx`, chat-file upload and invite |
-    | Graph | `https://graph.microsoft.com/.default offline_access` | `GET /me?$select=mySite`, shares fallback, preferred presence reset, automatic replies (see the Graph spec) |
+    | Graph | `https://graph.microsoft.com/.default offline_access` | `GET /me?$select=mySite`, shares fallback, channel file upload (`filesFolder`, then `PUT` and `GET` on its drive), preferred presence reset, automatic replies (see the Graph spec) |
     | IC3 | `https://ic3.teams.office.com/.default offline_access` | call control |
     | presence | `https://presence.teams.microsoft.com/.default offline_access` | presence subscriptions, status and status note |
 
@@ -3111,14 +3111,18 @@ paths:
       operationId: inviteChatFileMembers
       summary: Give the other chat members read access to a chat file
       description: |
-        The web client sends exactly this body, with every other member's AAD object id and no
-        notification flags, plus `prefer: ReturnSpecificErrorCode,getDefaultLink`. The returned
-        permission id and link become `fileInfo.shareId` and `fileInfo.shareUrl` of the
-        `properties.files` entry posted with the message. The link is a
-        `https://<host>/:b:/g/personal/<user>/<token>?email=<recipient>` "specific people" link
-        (`link.scope: users`, `link.type: view`); the permission also lists `grantedToIdentitiesV2`
-        and a `shareId` of its own. Members without an `8:orgid:` id (personal accounts) are left
-        out by the bridge; how the web client shares with them is not captured.
+        The web client sends this body, with every other member's AAD object id and no
+        notification flags, plus `prefer: ReturnSpecificErrorCode,getDefaultLink`. Without that
+        header SharePoint answers 400 `invalidRequest` "RequireSignIn and SendInvitation cannot
+        both be false" (observed 2026-12-17), so the bridge sends the header and also
+        `requireSignIn: true, sendInvitation: false`. The returned permission id and link become
+        `fileInfo.shareId` and `fileInfo.shareUrl` of the `properties.files` entry posted with the
+        message. The link is a `https://<host>/:b:/g/personal/<user>/<token>?email=<recipient>`
+        "specific people" link (`link.scope: users`, `link.type: view`); the permission also lists
+        `grantedToIdentitiesV2` and a `shareId` of its own. On 2026-12-17 the permission carried
+        the link as `mainLink` (`audience: OnlyPeopleAdded`) instead of `link`; the bridge reads
+        either. Members without an `8:orgid:` id (personal accounts) are left out by the bridge;
+        how the web client shares with them is not captured.
       security:
         - sharePointBearer: []
       parameters:
@@ -3148,6 +3152,12 @@ paths:
                   items:
                     type: string
                     enum: [read]
+                requireSignIn:
+                  type: boolean
+                  description: Sent `true` by the bridge, not by the web client.
+                sendInvitation:
+                  type: boolean
+                  description: Sent `false` by the bridge, not by the web client.
       responses:
         '200':
           description: One permission covering all recipients, scope `users` ("specific people").
@@ -3168,11 +3178,17 @@ paths:
                           properties:
                             webUrl:
                               type: string
+                        mainLink:
+                          type: object
+                          properties:
+                            webUrl:
+                              type: string
         default:
           description: Any status >= 400 fails the Matrix message with up to 4 KiB of the body.
       x-bridge-usage: used
       x-evidence:
         - "pkg/msteams/chatfiles.go:UploadChatFile"
+        - "observed: invite answers of 2026-12-17"
   /_api/web/GetFolderByServerRelativeUrl(@v)/Files/addStub(@fn):
     servers:
       - &oneDriveSite
@@ -8117,7 +8133,11 @@ components:
             groupId:
               type: string
               format: uuid
-          x-bridge-usage: documented-only
+              description: The team's id in Microsoft Graph; the bridge finds a channel's files folder with it.
+            sharepointSiteUrl:
+              type: string
+              example: https://contoso.sharepoint.com/sites/Team
+              x-bridge-usage: documented-only
       x-evidence:
         - "pkg/msteams/contacts.go:rawTeam"
         - "teams-api@60cd5c1 resources/chatsvcagg/conversations/conversations-1.json"
@@ -11826,6 +11846,10 @@ components:
         `uploadChatFile` (or the chunked upload) and `inviteChatFileMembers`. The web client sent
         `permissionScope: null` and `sharepointIds {listId, listItemUniqueId, siteId, siteUrl, webId,
         driveId}` with nulls where it had no value; the bridge sends `permissionScope: SpecificPeople`.
+        A file posted to a channel lives in the channel's folder of the team's SharePoint site; its
+        card has the site as `baseUrl` and `fileInfo.siteUrl` (no trailing `/`), `permissionScope`,
+        `shareUrl` and `shareId` null, and `fileChicletState.serviceName: teams` (seen on a channel
+        message of 2026-11). The bridge builds that card for files it uploads to a channel.
       properties:
         '@type':
           type: string
