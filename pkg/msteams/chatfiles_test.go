@@ -18,10 +18,12 @@ package msteams
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -165,6 +167,62 @@ func TestUploadChannelFile(t *testing.T) {
 	}
 }
 
+func TestUploadChannelFileRefusesAnswersWithoutIDs(t *testing.T) {
+	const item = `{"name":"a.zip","webUrl":"https://contoso.sharepoint.com/sites/Team/a.zip","sharepointIds":{"listItemUniqueId":"7399cf53","siteId":"a7cdddaa","siteUrl":"https://contoso.sharepoint.com/sites/Team"}}`
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"graph-token","expires_in":3600}`))
+	}))
+	t.Cleanup(tokens.Close)
+	for _, tc := range []struct{ name, upload, item, step string }{
+		{"upload without an item id", `{"name":"a.zip"}`, item, "upload: no item id"},
+		{"item without a url", `{"id":"01FILE"}`, strings.Replace(item, `"webUrl"`, `"otherUrl"`, 1), "read the uploaded file: no url"},
+		{"item without a site id", `{"id":"01FILE"}`, strings.Replace(item, `"siteId"`, `"otherId"`, 1), "read the uploaded file: no url"},
+		{"item without sharepoint ids", `{"id":"01FILE"}`, `{"name":"a.zip","webUrl":"https://contoso.sharepoint.com/sites/Team/a.zip"}`, "read the uploaded file: no url"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/filesFolder"):
+				_, _ = w.Write([]byte(`{"id":"01FOLDER","parentReference":{"driveId":"b!drive"}}`))
+			case r.Method == "PUT":
+				_, _ = w.Write([]byte(tc.upload))
+			default:
+				_, _ = w.Write([]byte(tc.item))
+			}
+		}))
+		t.Cleanup(srv.Close)
+		c, err := NewClient(ClientConfig{UserMRI: "8:orgid:me", TenantID: "tenant", RefreshToken: "rt", Logger: zerolog.Nop()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		c.tokenEndpointForTest = tokens.URL
+		c.graphURLForTest = srv.URL
+		if _, err := c.UploadChannelFile(context.Background(), "group", "19:abc123@thread.tacv2", "a.zip", []byte("zip")); err == nil || !strings.HasPrefix(err.Error(), tc.step) {
+			t.Errorf("%s: error %v, want one from the step %q", tc.name, err, tc.step)
+		}
+	}
+}
+
+func TestBearerJSONBoundsTheAnswerToTheByte(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+		_, _ = w.Write([]byte(`{"name":"` + strings.Repeat("a", size-len(`{"name":""}`)) + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(ClientConfig{UserMRI: "8:orgid:me", Logger: zerolog.Nop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	var out struct{ Name string }
+	if err := c.bearerJSON(context.Background(), "GET", srv.URL+"?size="+strconv.Itoa(maxBearerAnswer), "token", nil, "", &out); err != nil {
+		t.Errorf("an answer of exactly %d bytes gave %v", maxBearerAnswer, err)
+	}
+	if err := c.bearerJSON(context.Background(), "GET", srv.URL+"?size="+strconv.Itoa(maxBearerAnswer+1), "token", nil, "", &out); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("an answer of %d bytes gave %v, want ErrTooLarge", maxBearerAnswer+1, err)
+	}
+}
+
 func TestBuildPropertiesWithFiles(t *testing.T) {
 	props, ok := buildProperties(SendOptions{
 		Mentions: []Mention{{UserID: "8:orgid:bob"}},
@@ -194,7 +252,7 @@ func TestBuildPropertiesWithFiles(t *testing.T) {
 
 func TestChannelFileCard(t *testing.T) {
 	var cards []map[string]any
-	if err := json.Unmarshal([]byte(fileCardsJSON([]ChatFile{{Name: "a.pdf", UniqueID: "7399cf53", SiteURL: "https://contoso.sharepoint.com/sites/Team", InChannel: true}})), &cards); err != nil || len(cards) != 1 {
+	if err := json.Unmarshal([]byte(FileCardsJSON([]ChatFile{{Name: "a.pdf", UniqueID: "7399cf53", SiteURL: "https://contoso.sharepoint.com/sites/Team", InChannel: true}})), &cards); err != nil || len(cards) != 1 {
 		t.Fatalf("cards = %v (%v)", cards, err)
 	}
 	card := cards[0]

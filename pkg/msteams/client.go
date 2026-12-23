@@ -29,12 +29,8 @@ import (
 
 const (
 	DefaultChatSvcBase = "https://apac.ng.msg.teams.microsoft.com"
-	DefaultAuthSvcBase = "https://teams.microsoft.com/api/authsvc/v1.0"
 	DefaultMTBase      = "https://teams.microsoft.com/api/mt/part/emea-03"
-	DefaultTrouterBase = "https://go.trouter.teams.microsoft.com/v4"
 	DefaultAMSBase     = "https://teams.microsoft.com/api/amsMTProd"
-	// Not known yet, so an organisation's own emoji stays text.
-	DefaultCustomEmojiURL = ""
 
 	// AMS's platform-id regex accepts only SkypeOfficialClient/<build>/<ver>.
 	// Other values (Teams/*, Mozilla/*, SkypeiOS/*, SkypeTeams/*) get a 400.
@@ -138,6 +134,8 @@ type Client struct {
 	trouterCount    atomic.Uint64
 	trouterCmdSeq   atomic.Uint64
 	trouterWait     func(time.Duration) <-chan time.Time
+	trouterNow      func() time.Time
+	trouterTicks    func(time.Duration) (ticks <-chan time.Time, stop func())
 
 	cachedNamesLock sync.RWMutex
 	cachedNames     map[string]string
@@ -211,6 +209,13 @@ func (c *Client) claimSent(clientMessageID string) bool {
 	return true
 }
 
+// unmarkSent drops a failed send's id, so a message carrying it is not taken for our own echo.
+func (c *Client) unmarkSent(clientMessageID string) {
+	c.sentMessagesLock.Lock()
+	defer c.sentMessagesLock.Unlock()
+	delete(c.sentMessages, clientMessageID)
+}
+
 func (c *Client) CachedDisplayName(mri string) string {
 	c.cachedNamesLock.RLock()
 	defer c.cachedNamesLock.RUnlock()
@@ -282,6 +287,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 		credentialsRefused: make(chan error, 1),
 		trouterWait:        time.After,
+		trouterNow:         time.Now,
+		trouterTicks:       newTicks,
 		refusedScopes:      make(map[string]bool),
 		refusedSharePoint:  make(map[string]bool),
 		redirectPairs:      make(map[[2]string]struct{}),
@@ -392,6 +399,19 @@ func (c *Client) Events() <-chan Event {
 
 func (c *Client) ResyncNeeded() <-chan struct{} {
 	return c.resyncNeeded
+}
+
+func newTicks(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// requestResync asks the connector for one chat resync; one still pending covers this request.
+func (c *Client) requestResync() {
+	select {
+	case c.resyncNeeded <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Client) CredentialsRefused() <-chan error {

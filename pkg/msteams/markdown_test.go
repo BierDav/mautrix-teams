@@ -39,6 +39,36 @@ func TestInlineEmojiNotAnAttachment(t *testing.T) {
 	}
 }
 
+func TestReplaceCustomEmojisPassesNameObjectAndSource(t *testing.T) {
+	body := `<p>a <img alt="thank you" itemid="thank&amp;you;0-weu-d1-0123" itemtype="http://schema.skype.com/CustomEmoji" ` +
+		`src="https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-0123/views/imgt2_anim?a=1&amp;b=2"> b ` +
+		`<img itemtype='http://schema.skype.com/CustomEmoji' alt='party'> c <img itemtype="http://schema.skype.com/CustomEmoji"> ` +
+		`<img itemtype="http://schema.skype.com/Emoji" alt="😉" itemid="wink"> <img src="https://example.org/x.png"></p>`
+	var seen []string
+	out := ReplaceCustomEmojis(body, func(name, objectID, src string) string {
+		seen = append(seen, name+"|"+objectID+"|"+src)
+		return "[" + name + "]"
+	})
+	want := []string{
+		"thank&you|0-weu-d1-0123|https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-0123/views/imgt2_anim?a=1&b=2",
+		"party||", "emoji||",
+	}
+	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
+		t.Errorf("replace saw\n%s\nwant\n%s", strings.Join(seen, "\n"), strings.Join(want, "\n"))
+	}
+	if wantOut := `<p>a [thank&you] b [party] c [emoji] <img itemtype="http://schema.skype.com/Emoji" alt="😉" itemid="wink"> <img src="https://example.org/x.png"></p>`; out != wantOut {
+		t.Errorf("out %q, want %q", out, wantOut)
+	}
+}
+
+func TestHTMLToMatrixPlainKeepsCustomEmoticonsAlt(t *testing.T) {
+	plain, _ := HTMLToMatrix(`<p>nice <img data-mx-emoticon src="mxc://example.org/a" alt=":a&amp;b:" height="32"> work ` +
+		`<img src="mxc://example.org/c" alt="a picture"> <img data-mx-emoticon src="mxc://example.org/d"></p>`)
+	if want := "nice :a&b: work"; plain != want {
+		t.Errorf("plain %q, want %q", plain, want)
+	}
+}
+
 // TestStickerStillExtracted confirms the regex split didn't accidentally drop
 // real standalone image types. Stickers/Giphy/FlikMsg still become parts.
 func TestStickerStillExtracted(t *testing.T) {
@@ -204,5 +234,37 @@ func TestStripCodeBlockPlaceholders(t *testing.T) {
 	}
 	if plain, _ := HTMLToMatrix(out); plain != "a\n\nb\nc" {
 		t.Errorf("plain = %q", plain)
+	}
+}
+
+func TestOriginalImageURL(t *testing.T) {
+	const obj = "https://eu-api.asm.skype.com/v1/objects/0-weu-d1-abc"
+	for _, tc := range []struct{ src, want string }{
+		{obj + "/views/imgo", obj + "/views/imgpsh_fullsize"},
+		{obj + "/views/imgo?v=1", obj + "/views/imgpsh_fullsize"},
+		{obj, obj + "/views/imgpsh_fullsize"},
+		{obj + "/", obj + "/views/imgpsh_fullsize"},
+		{obj + "/views/imgpsh_fullsize", ""},
+		{obj + "%3Fx/views/imgo", obj + "%3Fx/views/imgpsh_fullsize"},
+		{obj + "%2Fx/views/imgo", obj + "%2Fx/views/imgpsh_fullsize"},
+		{"https://statics.teams.cdn.office.net/evergreen-assets/x.png", ""},
+		{"https://cdn.example/v1/objects/x/views/imgo", ""},
+		{"https://cdn.example/image?next=/v1/objects/0-x/views/imgo", ""},
+		{"http://eu-api.asm.skype.com/v1/objects/0-weu-d1-abc/views/imgo", ""},
+	} {
+		if got := originalImageURL(tc.src); got != tc.want {
+			t.Errorf("originalImageURL(%q) = %q, want %q", tc.src, got, tc.want)
+		}
+	}
+
+	foreign := `<p><img itemtype="http://schema.skype.com/AMSImage" src="https://cdn.example/image?next=/v1/objects/0-x/views/imgo"></p>`
+	if atts := ExtractAMSAttachments(foreign); len(atts) != 1 || atts[0].OriginalURL != "" {
+		t.Fatalf("non-AMS image attachment = %+v", atts)
+	}
+
+	body := `<p><img itemtype="http://schema.skype.com/AMSImage" src="` + obj + `/views/imgo" alt="pasted"></p>`
+	atts := ExtractAMSAttachments(body)
+	if len(atts) != 1 || atts[0].URL != obj+"/views/imgo" || atts[0].OriginalURL != obj+"/views/imgpsh_fullsize" {
+		t.Fatalf("inline image attachment = %+v", atts)
 	}
 }

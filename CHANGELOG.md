@@ -6,6 +6,298 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [34.2] - 2026-12-19
+
+### Added
+
+- An organisation's own emoji in a Teams message shows in Matrix as its
+  picture, in clients that show inline custom emoji. In other clients, a
+  message holding nothing but such emoji shows each emoji's name, and other
+  messages show as before. The picture is fetched only from that emoji's own
+  address on a Teams media host, or from your region's media service when that
+  fails; a picture that could not be fetched shows as the emoji's name and is
+  tried again after ten minutes.
+- A call notice in a group or meeting chat names who started the call when the
+  bridge knows it: the bridge learns it from the meeting's live state, which it
+  reads with `calls.element_call` on. Otherwise the notice reads as before.
+  The name stays on every end notice and edit of that call until the next
+  call starts; a name holding a control or bidirectional control character
+  (such as U+202E) is not shown.
+- A pinned agenda of what is still ahead today and tomorrow in your Teams
+  calendar, in your room with the bridge bot, edited in place as the calendar
+  changes. It is off by default (`calls.meeting_agenda`), and each login can
+  turn it on or off for itself with `meeting-notices agenda on|off`. A Teams
+  meeting shows its title and organiser; any other event shows its time and
+  "Busy". Times are in your calendar's offset from UTC. The agenda turns to the
+  new day at your calendar's midnight, from the last calendar read. A meeting
+  moved without Teams telling the bridge shows at the next hourly read. In the
+  agenda and in reminders, a control or bidirectional control character in a
+  meeting's title shows as a space, and an organiser whose name holds one is
+  not named.
+- A reminder a few minutes before each Teams meeting in your calendar: in the
+  meeting chat's room when that room is yours alone, otherwise in your room
+  with the bridge bot. It names the meeting, its time, its organiser and the
+  join link `create-meeting` shows. Off by default
+  (`calls.meeting_reminder_minutes: 0`); each login sets its own lead of 1 to
+  60 minutes with `meeting-notices reminder <minutes>` or turns it off with
+  `meeting-notices reminder off`. A reminder whose meeting has started is not
+  posted. A restart neither loses nor repeats one, unless the homeserver forgot
+  the send in between: Synapse remembers it for 30 to 60 minutes and not across
+  its own restart, and then a second reminder is posted rather than none. A
+  reminder that could not be posted is tried again each minute until its
+  meeting starts. A reminder can be missed while the Teams calendar cannot be
+  read. A meeting moved without Teams telling the bridge is seen at the next
+  hourly read.
+
+### Changed
+
+- The bridge reads the Teams calendar when any calendar notice is on for a
+  login (the pinned next meeting, the agenda or the reminders), not only with
+  `calls.upcoming_meetings`, and reads nothing while all of them are off.
+- The bridge keeps what an edit needs for your own messages from this version
+  on. An edit from Matrix of a message sent before the update is refused with a
+  notice saying the message was not changed in Teams and why, a plain-text one
+  too, since the bridge cannot tell whether it carried a quote; this fades as
+  older messages are no longer edited.
+- An edit from Matrix of a message that carries a card, a sticker, a GIF, a
+  video message or a bare link to a file is refused with that notice too: the
+  bridge cannot send such a part again, and a Teams edit without it would
+  delete it.
+- A Teams card nested more than eight levels deep now shows as its card line
+  ("Card:" with its text and link) instead of its full text: each level costs
+  the bridge another read of the card, and real cards nest a few.
+- The network config no longer offers `backfill.conversation_count`,
+  `backfill.enabled` or the `endpoints` host overrides: the bridge never read
+  them. History backfill is switched by mautrix-go's own `backfill.enabled` in
+  the main config's `backfill` section, beside `max_initial_messages`, and is
+  off by default there. A config that still has the old keys loads as before;
+  the bridge leaves them out when it next writes the config.
+- The plain text of a message from Teams, which Matrix clients show in
+  notifications and where they don't render formatting, is now written by
+  mautrix's own HTML parser: bold, italic, code, quotes, lists and headings
+  show in Markdown, a code block keeps its indentation, and a web link keeps
+  its address. A table's cells run together there; the formatted message
+  keeps the table.
+- Mentions from Matrix are read by mautrix's own link parser, so `matrix:`
+  links and percent-encoded `matrix.to` links to Teams users mention them too.
+- The bridge no longer replaces bridgev2's own `set-relay`, `unset-relay`,
+  `debug-account-data`, `debug-register-push` and `debug-reset-network`
+  commands with a "not supported" reply. bridgev2 answers them itself:
+  `set-relay` refuses while relay mode is off in the bridge config, and the
+  three debug commands stay limited to bridge administrators. `set-relay` and
+  `unset-relay` show in `help` again.
+- The bot's avatar follows bridgev2's own `appservice.bot.avatar`. The bridge
+  sets the Teams logo as the bot avatar only while that key is empty, when it
+  uploads the logo (the first start, or when its cached copy
+  `mautrix-teams.icon.<hash>` in the working directory is gone). A set key, or
+  `remove`, is never overridden. With the key empty, a bot avatar set by hand is
+  replaced when the logo is uploaded; set the key, or `remove`, to keep your
+  own.
+- Links in adaptive cards follow the same rule as links in messages: ftp and
+  magnet addresses become links too, as the Matrix spec allows; javascript:,
+  data:, file: and other addresses stay text.
+- The bridge finds the homeserver's LiveKit service for Element Call through
+  the Matrix spec's stable `GET /_matrix/client/v1/rtc/transports` first, and
+  reads `.well-known` only when the homeserver doesn't list one there. Call
+  membership, the delayed leave and the LiveKit token stay as Element Call's
+  default mode reads them. It reads the spec's `transports` key itself, as
+  mautrix-go v0.34.0's `RTCTransports` decodes `rtc_transports`.
+
+### Removed
+
+- The `mute_chats_by_default` network option, which no code ever read. Configs
+  that still carry it load as before, and the config upgrade drops it.
+
+### Fixed
+
+- A Teams message holding nothing but an organisation's own emoji is no longer
+  left out of Matrix.
+- The log line for a Teams meeting going live no longer holds the starter's
+  Teams id at the info level; the id is logged at the debug level only.
+- Editing a message from Matrix no longer deletes what it carried in Teams: the
+  edit sends the message's quote, pictures and file cards again with the new
+  text and its mentions, since a Teams edit replaces the whole message. When
+  the bridge cannot send them again, it refuses the edit with a notice in the
+  room saying the message was not changed in Teams and why, and asks you to
+  edit it in Teams instead.
+- A Teams card the bridge cannot draw, such as one made of pictures, tables,
+  rich text or a hero card, no longer arrives in Matrix as an empty message. It
+  shows as a short line, "Card:" with the text it holds, then its link, or
+  "Card: open it in Teams to see it" when it holds neither. A card the bridge
+  cannot read at all shows that last line too, instead of the whole message
+  being left out.
+- Cards a message carries in its properties now show after the message's text
+  instead of being left out.
+- When the push connection to Teams stops delivering without closing, the
+  bridge now notices within about two minutes and reconnects, instead of
+  waiting until the system gives up on the connection. Before, Teams messages
+  could stop reaching Matrix with no error shown.
+- After every reconnect, the bridge catches up on the chats that changed while
+  it was away, as it already did when Teams reported lost messages. It does so
+  at most once every five minutes.
+- When Teams refused the bridge's push registration for messages, at its
+  renewal or when the connection was made, Teams messages stopped arriving in
+  Matrix until the bridge was restarted or the connection dropped, with nothing
+  shown. The bridge now treats such a refusal like a dead connection: it
+  reconnects, registers again and catches up on the chats that changed. While
+  the registration keeps failing, it waits longer between tries, up to five
+  minutes. A refused registration for calls is logged and tried again at the
+  next registration, and messages keep flowing.
+- Every failed registration is now logged with the step that failed and the
+  status Teams answered; the answer's text is kept to the debug log.
+- Mute, raise hand, lobby admit and deny, screen sharing and hang-up in a Teams
+  call no longer fail once the call has run past the sign-in token it started
+  with. Each request to the call now takes a current token, and when Teams
+  refuses one, the bridge refreshes it once and sends the request again.
+- Messages Teams sends as rich-text objects, such as some pictures, now reach
+  Matrix as they arrive; before, only a history backfill brought them in. The
+  live path takes every message kind the backfill takes.
+- The bridge answers every call update Teams pushes with the request's ids, as
+  it already did for the call acceptance. Another Teams client reported that
+  without them Teams sends the same updates again and stops sending meeting
+  roster updates.
+- A call update from Teams is no longer written to the log at info level with
+  its subject, its join link and the names it carries; at debug the bridge
+  logs the call's ids only.
+- Backfill no longer stops early in a long chat when the history holds an
+  empty stretch (it ends after ten empty history pages in a row), and a message
+  edited in Teams comes in once, in its place, with its newest text.
+- After the bridge was away, catching up on a chat no longer stops early when
+  an old message was edited in the meantime; the messages sent around that
+  edit come in too.
+- A reply from Matrix shows the quoted message's text in the Teams quote box
+  instead of "…", also after the reply is edited, and carries the reference to
+  the quoted message that Teams' own replies carry. When the quoted message
+  was edited, the quote shows its newest text, as the homeserver reports the
+  edit.
+- A mention sent from Matrix carries the person's name and the mention id in
+  the form Teams' own clients send, and mentions coming from Teams are matched
+  to the right person even when Teams lists them out of order, so an @everyone
+  or channel mention no longer shows as a mention of someone else.
+- When a Matrix user stops typing, the typing indicator in Teams clears at once
+  instead of lingering.
+- With `sync_teams_presence` on, a Teams contact's presence shows in Matrix
+  from the start instead of only after their next change, and the bridge
+  renews its presence subscriptions every 30 minutes, so presence no longer
+  goes stale while the connection stays up.
+- A picture in a Teams message that does not come from the homeserver (Matrix
+  shows pictures only from mxc:) is no longer lost: it becomes a link to its
+  address, named by its alt text or "image", or only its alt text when the
+  address is not one Matrix allows. Inside a link it shows as its alt text.
+  Organisation emoji are unchanged.
+- Signing in through the browser accepts the pasted address of the blank page
+  inside other text (after a space or an opening bracket or quote), without
+  its `https://`, and followed by the sentence's comma, semicolon or full stop;
+  a full stop right after the code is kept. The log names why a paste was
+  refused, never the paste.
+- A mention in a plain-text Matrix message (no formatting) highlights the
+  person in Teams the way a mention pill does: their name becomes the mention,
+  matched only as a whole word, and the mention carries their name.
+- The ids in a reply's quote are escaped as HTML attributes.
+- Pictures, videos and voice messages sent from Matrix write the address and
+  id Teams' media service answers into Teams' HTML escaped, and an answer whose
+  object id is not shaped like one is refused before anything is uploaded.
+- A picture or file from Matrix that Teams' media service refuses no longer
+  shows the service's answer in the room: the notice names the status, and the
+  answer's first 512 bytes go to the debug log only.
+- A message or edit sent from Matrix is now recognised as the bridge's own even
+  when Teams echoes it back before answering the send; such an early echo used
+  to be taken as a new message or edit from Teams.
+- The bridge no longer uploads its network icon again at every start when its
+  working folder cannot be written, such as for a service started in `/`: the
+  icon's cache now falls back to the user cache folder and then the temp
+  folder, and a write that no folder takes is logged with the paths it tried
+  (#10, thanks to @jostreff).
+- A plain reply, an edit of a reply or a picture's caption sent from Matrix
+  keeps its line breaks in Teams; before, its lines arrived run together.
+- A Teams message sent as plain text keeps its line breaks in Matrix, and text
+  in it that looks like markup, such as `<b>` or a link, shows as written
+  instead of as formatting.
+
+### Security
+
+- A link in a Teams message whose address the Matrix spec does not allow (any
+  scheme besides https, http, ftp, mailto and magnet, such as javascript:,
+  file:, data: or vbscript:, or a relative address) reaches Matrix as its text
+  alone, without the address.
+- A shared file's link and a call notice's join link are escaped in the
+  formatted message, and a shared file's link becomes a link only when it is a
+  web address; other addresses show as text.
+- pion/dtls `v3.1.14` fixes six published advisories in the DTLS handshake of
+  direct one-to-one calls and of the Element Call media connection, code the
+  bridge does reach: a peer could impersonate another through signature scheme
+  confusion, grow the handshake cache without bound, or cost CPU with an
+  oversized RSA key or a repeated client certificate check. Two more concern
+  session resumption, which the bridge doesn't turn on.
+- The bridge sends a login's OpenID token to the homeserver's LiveKit service
+  only over https: the service's address, from `rtc/transports` and from
+  `.well-known` alike, must be an absolute https address with a host, and a
+  redirect is followed only to such an address (at most ten, as before). Any
+  other address, such as http:// or one without a host, is refused and the
+  bridge does not connect to the LiveKit room. Errors from that request name
+  only the kind of failure, never the service's URL, host or address.
+- The bridge's log lines above the debug level no longer hold the web
+  addresses it requests, the network addresses of a call's media connection,
+  the names of shared files, people's Teams or Matrix ids, or the text of a
+  service's error answer. A failed request names what was asked and its status
+  or the kind of failure, such as "dial tcp: connection refused" or "lookup: no
+  such host", and the details are logged at the debug level only. Before, a
+  failed download of a shared file could log the file's download link, which
+  opens the file without signing in.
+
+### Known limits
+
+- The delayed leave of a call uses Synapse's unstable delay parameter
+  (`org.matrix.msc4140.delay`), which Synapse marks for removal at the end of
+  2026. On a Synapse without it, the delayed leave is refused: the bridge logs
+  a warning and joins anyway, and a crash then leaves its call membership until
+  the membership expires.
+
+## [34.1] - 2026-12-18
+
+### Added
+
+- A sign-in through the browser (authorization code) beside the device-code
+  sign-in, for tenants that block the device code: run `login auth_code`, sign
+  in at the link the bot gives, then paste back the address of the blank page
+  the browser lands on. Verified with a work or school account (thanks to
+  @coffee-the-dev).
+- Adaptive cards that bots, workflows and apps post in Teams show in Matrix as
+  text with their facts and links, in their thread, instead of Teams' "card
+  unsupported" line (thanks to @coffee-the-dev).
+
+## [34.0] - 2026-12-18
+
+Tracks mautrix-go `v0.34.0`.
+
+### Added
+
+- Files sent from Matrix to a Teams channel go to the channel's files folder
+  and show there as file cards, as Teams posts them; before, the bridge
+  refused them (#8, thanks to @BierDav).
+
+### Changed
+
+- Building the bridge needs Go 1.27 and no longer needs libolm: encryption
+  now runs on mautrix-go's own Go implementation of olm.
+- On its first start the bridge upgrades its database for mautrix-go
+  `v0.34.0`. 33.0 still starts on the upgraded database.
+- With `backfill.queue.enabled` or `backfill.queue.manual` on, the bridge no
+  longer starts on a standard Matrix homeserver such as Synapse, which can't
+  insert messages into history; 33.0 only warned. Turn both off there.
+
+### Fixed
+
+- Personal Microsoft accounts whose Teams ID doesn't start with `8:live:` no
+  longer fail to refresh their login with `AADSTS70002`, and commands that
+  take `work` or `personal` pick them as personal (#6, thanks to @jostreff).
+- Images pasted into a Teams message reach Matrix at their full size and in
+  their original format instead of as a smaller JPEG (#7, thanks to
+  @aincube).
+- Files sent from Matrix to a Teams chat are shared with its members again;
+  SharePoint had started refusing the share, so the message failed (#8,
+  thanks to @BierDav).
+
 ## [33.0] - 2026-11-17
 
 Tracks mautrix-go `v0.33.0` (#4, thanks to @davidj4tech).

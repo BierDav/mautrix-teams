@@ -18,6 +18,7 @@ package connector
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
-	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -89,6 +89,14 @@ func (f fakeMatrix) GhostIntent(userID networkid.UserID) bridgev2.MatrixAPI {
 func (fakeMatrix) FormatGhostMXID(userID networkid.UserID) id.UserID {
 	return id.NewUserID("msteams_"+string(userID), "example.com")
 }
+func (fakeMatrix) ParseGhostMXID(userID id.UserID) (networkid.UserID, bool) {
+	local, server, err := userID.Parse()
+	if err != nil || server != "example.com" {
+		return "", false
+	}
+	ghost, ok := strings.CutPrefix(local, "msteams_")
+	return networkid.UserID(ghost), ok
+}
 func (f fakeMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
 	return f.members, nil
 }
@@ -136,7 +144,7 @@ func TestRenderConversationMentions(t *testing.T) {
 		if html != want {
 			t.Errorf("split %v:\n got %s\nwant %s", split, html, want)
 		}
-		if plain != "Standup #Elsewhere @Everyone @Oncall Jane" {
+		if plain != "Standup (https://matrix.to/#/!channel:example.com) #Elsewhere **@Everyone** **@Oncall** Jane" {
 			t.Errorf("split %v: plain %q", split, plain)
 		}
 		if len(mentioned) != 1 || mentioned[0] != jane {
@@ -209,23 +217,57 @@ func newEmojiTestClient(t *testing.T, pattern, amsBase string) (*TeamsClient, *e
 	return &TeamsClient{Main: tc, Client: teams, UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "login"}}}, bot
 }
 
-func TestReactionSyncShowsCustomEmoji(t *testing.T) {
-	const custom = "thankyou;0-weu-d1-0123456789abcdef0123456789abcdef"
-	client, _ := newEmojiTestClient(t, "", "")
-	sync := client.reactionSync(context.Background(), msteams.Event{ThreadID: "19:chat@thread.v2", Message: &msteams.Message{ID: "1", Reactions: []msteams.Reaction{
-		{Type: custom, UserID: "8:orgid:00000000-0000-0000-0000-00000000000a"},
-	}}})
-	user := sync.Reactions.Users[teamsid.MakeUserID("8:orgid:00000000-0000-0000-0000-00000000000a")]
-	if user == nil || len(user.Reactions) != 1 || user.Reactions[0].Emoji != ":thankyou:" || user.Reactions[0].EmojiID != custom || user.Reactions[0].ExtraContent != nil {
-		t.Errorf("synced reactions = %+v", user)
+func TestReactionsKeepCustomEmojiAsText(t *testing.T) {
+	const (
+		alice  = "8:orgid:00000000-0000-0000-0000-00000000000a"
+		object = "0-weu-d1-0123456789abcdef0123456789abcdef"
+	)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...))
+	}))
+	t.Cleanup(srv.Close)
+	client, bot := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
+	client.Main.br.DB.KV.Set(context.Background(), customEmojiPictureKey(object), "mxc://example.com/stored")
+	msg := &msteams.Message{ID: "1", Reactions: []msteams.Reaction{
+		{Type: "thankyou;" + object, UserID: alice}, {Type: "thanks;0-other", UserID: alice},
+	}}
+	user := client.reactionSync(msteams.Event{ThreadID: "19:chat@thread.v2", Message: msg}).Reactions.Users[teamsid.MakeUserID(alice)]
+	backfilled := backfillReactionsFor(msg)
+	if user == nil || len(user.Reactions) != 2 || len(backfilled) != 2 {
+		t.Fatalf("synced %+v, backfilled %+v", user, backfilled)
+	}
+	for _, r := range append(user.Reactions, backfilled...) {
+		name, _, _ := strings.Cut(string(r.EmojiID), ";")
+		if r.Emoji != ":"+name+":" || r.ExtraContent != nil {
+			t.Errorf("%s shows as %q with %v, want :%s: alone", r.EmojiID, r.Emoji, r.ExtraContent, name)
+		}
+	}
+	if n := requests.Load(); n != 0 || len(bot.uploads) != 0 {
+		t.Errorf("%d requests and %d uploads for reactions; want none", n, len(bot.uploads))
 	}
 }
 
-func TestReactionSyncShowsCustomEmojiPicture(t *testing.T) {
-	const (
-		alice, bob = "8:orgid:00000000-0000-0000-0000-00000000000a", "8:orgid:00000000-0000-0000-0000-00000000000c"
-		object     = "0-weu-d1-0123456789abcdef0123456789abcdef"
-	)
+// customEmojiImg is Teams' markup of an organisation's own emoji, its src on a host no Teams token goes to.
+func customEmojiImg(name, objectID string) string {
+	return `<span contenteditable="false"><img alt="` + name + `" itemid="` + name + `;` + objectID +
+		`" itemtype="http://schema.skype.com/CustomEmoji" src="https://media.example.org/v1/objects/` + objectID +
+		`/views/imgt2_anim" style="width:20px;height:20px;"></span>`
+}
+
+func convertedText(ctx context.Context, t *testing.T, client *TeamsClient, content string) *event.MessageEventContent {
+	t.Helper()
+	out, err := client.convertIncomingMessage(ctx, nil, nil, &msteams.Message{ID: "1", ThreadID: "19:chat@thread.v2",
+		MessageType: "RichText/Html", Content: content})
+	if err != nil || len(out.Parts) != 1 {
+		t.Fatalf("converted %+v, %v; want one part", out, err)
+	}
+	return out.Parts[0].Content
+}
+
+func TestCustomEmojiShowsAsItsPictureInline(t *testing.T) {
+	const object = "0-weu-d1-0123456789abcdef0123456789abcdef"
 	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...)
 	served := map[string]func(w http.ResponseWriter){
 		object:       func(w http.ResponseWriter) { _, _ = w.Write(png) },
@@ -244,49 +286,29 @@ func TestReactionSyncShowsCustomEmojiPicture(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)
-	reactions := []msteams.Reaction{
-		{Type: "thankyou;" + object, UserID: alice},
-		{Type: "thankyou;" + object, UserID: bob},
-		{Type: "refused;0-refused", UserID: alice},
-		{Type: "oversize;0-oversize", UserID: alice},
-		{Type: "page;0-page", UserID: alice},
-		{Type: "like", UserID: bob},
-	}
-	ev := msteams.Event{ThreadID: "19:chat@thread.v2", Message: &msteams.Message{ID: "1", Reactions: reactions}}
-	type shown struct {
-		emoji, shortcode string
-	}
-	want := map[string]shown{
-		"thankyou;" + object:  {"mxc://example.com/emoji1", ":thankyou:"},
-		"refused;0-refused":   {":refused:", ""},
-		"oversize;0-oversize": {":oversize:", ""},
-		"page;0-page":         {":page:", ""},
-		"like":                {msteams.DecodeReactionKey("like"), ""},
-	}
-	check := func(what string, got []*bridgev2.BackfillReaction) {
-		for _, r := range got {
-			shortcode, _ := r.ExtraContent["com.beeper.reaction.shortcode"].(string)
-			if w := want[string(r.EmojiID)]; r.Emoji != w.emoji || shortcode != w.shortcode || (w.shortcode == "") != (r.ExtraContent == nil) {
-				t.Errorf("%s: %s shows as %q with %v, want %q with shortcode %q", what, r.EmojiID, r.Emoji, r.ExtraContent, w.emoji, w.shortcode)
-			}
-		}
-	}
-
 	var logs bytes.Buffer
 	ctx := zerolog.New(&logs).WithContext(context.Background())
 	client, bot := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
+	content := "<p>nice " + customEmojiImg("thankyou", object) + " work " + customEmojiImg("refused", "0-refused") +
+		customEmojiImg("oversize", "0-oversize") + customEmojiImg("page", "0-page") + "</p>"
+	picture := `<img data-mx-emoticon src="mxc://example.com/emoji1" alt=":thankyou:" title=":thankyou:" height="32">`
 	for round := range 2 {
-		sync := client.reactionSync(ctx, ev)
-		var got []*bridgev2.BackfillReaction
-		for _, user := range sync.Reactions.Users {
-			got = append(got, user.Reactions...)
+		got := convertedText(ctx, t, client, content)
+		if got.Body != "nice :thankyou: work :refused::oversize::page:" {
+			t.Errorf("round %d: body %q", round, got.Body)
 		}
-		if len(got) != len(reactions) {
-			t.Fatalf("sync %d: %d reactions, want %d", round, len(got), len(reactions))
+		if !strings.Contains(got.FormattedBody, picture) || strings.Count(got.FormattedBody, "data-mx-emoticon") != 1 {
+			t.Errorf("round %d: formatted %q lacks the one picture %s", round, got.FormattedBody, picture)
 		}
-		check(fmt.Sprintf("sync %d", round), got)
+		for _, name := range []string{":refused:", ":oversize:", ":page:"} {
+			if !strings.Contains(got.FormattedBody, name) {
+				t.Errorf("round %d: formatted %q lacks %s", round, got.FormattedBody, name)
+			}
+		}
+		if strings.Contains(got.FormattedBody, "media.example.org") || strings.Contains(got.FormattedBody, "CustomEmoji") {
+			t.Errorf("round %d: formatted %q keeps Teams' image", round, got.FormattedBody)
+		}
 	}
-	check("backfill", client.backfillReactionsFor(ctx, ev.Message))
 	if want := map[string]int{object: 1, "0-refused": 1, "0-oversize": 1, "0-page": 1}; fmt.Sprint(requests) != fmt.Sprint(want) {
 		t.Errorf("requests %v, want %v", requests, want)
 	}
@@ -296,24 +318,64 @@ func TestReactionSyncShowsCustomEmojiPicture(t *testing.T) {
 	if n := strings.Count(logs.String(), "Showing an organisation's own emoji as its name"); n != 3 {
 		t.Errorf("%d log lines for pictures not had, want one each for three:\n%s", n, logs.String())
 	}
-
 	gaveUp, stop := context.WithCancel(ctx)
 	stop()
-	if picture := client.customEmojiPicture(gaveUp, "later;0-later", "0-later"); picture != "" {
+	if picture := client.customEmojiPicture(gaveUp, "later", "0-later", ""); picture != "" {
 		t.Errorf("a caller that gave up got %q", picture)
 	}
 	if fetch, _ := client.Main.customEmoji.begin("0-later"); !fetch {
 		t.Error("a caller that gave up marked the picture as failed")
 	}
+}
 
-	clear(requests)
-	unknown, _ := newEmojiTestClient(t, "", srv.URL)
-	if user := unknown.reactionSync(ctx, ev).Reactions.Users[teamsid.MakeUserID(alice)]; user == nil || user.Reactions[0].Emoji != ":thankyou:" || len(requests) != 0 {
-		t.Errorf("no URL known: %+v after requests %v", user, requests)
+func TestCustomEmojiOnlyMessageIsBridged(t *testing.T) {
+	const object = "0-weu-d1-0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name   string
+		status int
+		html   string
+	}{
+		{"with its picture", http.StatusOK, `<img data-mx-emoticon src="mxc://example.com/emoji1" alt=":thankyou:"`},
+		{"without its picture", http.StatusNotFound, `<span contenteditable="false">:thankyou:</span>`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write(append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...))
+		}))
+		client, _ := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
+		got := convertedText(context.Background(), t, client, customEmojiImg("thankyou", object))
+		srv.Close()
+		if got.Body != ":thankyou:" || !strings.Contains(got.FormattedBody, tc.html) {
+			t.Errorf("%s: body %q, formatted %q; want :thankyou: and %s", tc.name, got.Body, got.FormattedBody, tc.html)
+		}
 	}
 }
 
-func TestReactionEmojiChecksObjectIDFirst(t *testing.T) {
+func TestCustomEmojiPicturesPerMessageAreCapped(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...))
+	}))
+	t.Cleanup(srv.Close)
+	client, _ := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
+	var content strings.Builder
+	for i := 1; i <= maxNewPicturesPerMessage+1; i++ {
+		content.WriteString(customEmojiImg(fmt.Sprintf("e%d", i), fmt.Sprintf("0-cap%d", i)))
+	}
+	got := convertedText(context.Background(), t, client, content.String())
+	last := fmt.Sprintf(":e%d:", maxNewPicturesPerMessage+1)
+	if n := strings.Count(got.FormattedBody, "data-mx-emoticon"); n != maxNewPicturesPerMessage || !strings.Contains(got.FormattedBody, ">"+last+"<") ||
+		requests.Load() != maxNewPicturesPerMessage {
+		t.Errorf("%d pictures after %d requests, formatted %q; want %d and %s as text", n, requests.Load(), got.FormattedBody, maxNewPicturesPerMessage, last)
+	}
+	again := convertedText(context.Background(), t, client, content.String())
+	if n := strings.Count(again.FormattedBody, "data-mx-emoticon"); n != maxNewPicturesPerMessage+1 || requests.Load() != maxNewPicturesPerMessage+1 {
+		t.Errorf("seen again: %d pictures after %d requests; want all %d after one more", n, requests.Load(), maxNewPicturesPerMessage+1)
+	}
+}
+
+func TestCustomEmojiWithoutAnObjectStaysText(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -325,12 +387,37 @@ func TestReactionEmojiChecksObjectIDFirst(t *testing.T) {
 	client, _ := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
 	for _, objectID := range []string{"0-a/../b", "0-a b", strings.Repeat("a", 129)} {
 		client.Main.br.DB.KV.Set(ctx, customEmojiPictureKey(objectID), "mxc://example.com/stored")
-		if emoji, extra := client.reactionEmoji(ctx, "bad;"+objectID); emoji != ":bad:" || extra != nil {
-			t.Errorf("%q shows as %q with %v, want :bad: alone", objectID, emoji, extra)
+		if got := convertedText(ctx, t, client, customEmojiImg("bad", objectID)); got.Body != ":bad:" || strings.Contains(got.FormattedBody, "mxc://") {
+			t.Errorf("%q shows as %q / %q, want :bad: as text", objectID, got.Body, got.FormattedBody)
+		}
+	}
+	noID := `<img alt="party" itemtype="http://schema.skype.com/CustomEmoji" src="https://media.example.org/x">`
+	nothing := `<img itemtype="http://schema.skype.com/CustomEmoji">`
+	for markup, want := range map[string]string{noID: ":party:", nothing: ":emoji:"} {
+		if got := convertedText(ctx, t, client, markup); got.Body != want {
+			t.Errorf("%s shows as %q, want %s", markup, got.Body, want)
 		}
 	}
 	if n, failed := requests.Load(), client.Main.customEmoji.failed; n != 0 || len(failed) != 0 || logs.Len() != 0 {
 		t.Errorf("%d requests, failed list %v, logs %q; want none", n, failed, logs.String())
+	}
+}
+
+func TestCustomEmojiNameIsEscaped(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"with its picture", http.StatusOK}, {"without its picture", http.StatusNotFound}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write(append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...))
+		}))
+		client, _ := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
+		got := convertedText(context.Background(), t, client, "<p>a "+customEmojiImg(`&lt;b onclick=&quot;x&quot;&gt;`, "0-escaped")+"</p>")
+		srv.Close()
+		if got.Body != `a :<b onclick="x">:` || strings.Contains(got.FormattedBody, "<b") || !strings.Contains(got.FormattedBody, ":&lt;b onclick=&#34;x&#34;&gt;:") {
+			t.Errorf("%s: body %q, formatted %q", tc.name, got.Body, got.FormattedBody)
+		}
 	}
 }
 
@@ -376,70 +463,38 @@ func TestCustomEmojiFetches(t *testing.T) {
 	}
 }
 
-func TestReactionsDoNotWaitForPictures(t *testing.T) {
-	const slow = "thankyou;0-slow"
+func TestCustomEmojiPictureIsFetchedOnceForCallersAtOnce(t *testing.T) {
 	var requests atomic.Int32
-	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		_, _ = w.Write(png)
+		_, _ = w.Write(append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 100)...))
 	}))
 	t.Cleanup(srv.Close)
 	client, bot := newEmojiTestClient(t, srv.URL+"/v1/objects/<id>/views/emoji", srv.URL)
 	bot.started, bot.hold = make(chan struct{}, 2), make(chan struct{})
-	client.reactions = make(chan msteams.Event, 4)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	synced := make(chan *simplevent.ReactionSync, 4)
-	go client.reactionLoop(ctx, func(ctx context.Context, ev msteams.Event) { synced <- client.reactionSync(ctx, ev) })
-
-	reaction := func(id, key string) msteams.Event {
-		return msteams.Event{Type: msteams.EventTypeReaction, ThreadID: "19:chat@thread.v2", Message: &msteams.Message{ID: id,
-			Reactions: []msteams.Reaction{{Type: key, UserID: "8:orgid:00000000-0000-0000-0000-00000000000a"}}}}
-	}
-	handled := make(chan int, 1)
-	go func() {
-		n := 0
-		for _, ev := range []msteams.Event{reaction("1", slow), reaction("2", "like")} {
-			client.HandleTeamsEvent(ctx, ev)
-			n++
-		}
-		handled <- n
-	}()
+	ctx := context.Background()
+	first, second := make(chan id.ContentURIString, 1), make(chan id.ContentURIString, 1)
+	go func() { first <- client.customEmojiPicture(ctx, "slow", "0-slow", "") }()
 	bound := time.After(10 * time.Second)
 	select {
 	case <-bot.started:
 	case <-bound:
 		t.Fatal("the picture was never uploaded")
 	}
-	select {
-	case n := <-handled:
-		if n != 2 || len(synced) != 0 {
-			t.Errorf("%d events handled and %d reactions synced while the upload hung; want 2 and 0", n, len(synced))
-		}
-	case <-bound:
-		t.Fatal("handling the login's events waited for a picture")
-	}
-	second := make(chan id.ContentURIString, 1)
-	go func() { second <- client.customEmojiPicture(ctx, slow, "0-slow") }()
+	go func() { second <- client.customEmojiPicture(ctx, "slow", "0-slow", "") }()
 	close(bot.hold)
-	for _, want := range []string{"1", "2"} {
+	for _, got := range []chan id.ContentURIString{first, second} {
 		select {
-		case sync := <-synced:
-			if sync.TargetMessage != teamsid.MakeMessageID("19:chat@thread.v2", want) {
-				t.Errorf("synced %s, want message %s next", sync.TargetMessage, want)
+		case picture := <-got:
+			if picture != "mxc://example.com/emoji1" {
+				t.Errorf("a caller got %q, want the one fetch's picture", picture)
 			}
 		case <-bound:
-			t.Fatalf("message %s's reactions never synced", want)
+			t.Fatal("a caller never got the picture")
 		}
 	}
-	select {
-	case picture := <-second:
-		if picture != "mxc://example.com/emoji1" || requests.Load() != 1 {
-			t.Errorf("second caller got %q after %d requests; want the first fetch's picture after one", picture, requests.Load())
-		}
-	case <-bound:
-		t.Fatal("the second caller for the picture never returned")
+	if n := requests.Load(); n != 1 || len(bot.uploads) != 1 {
+		t.Errorf("%d requests and %d uploads for two callers, want one each", n, len(bot.uploads))
 	}
 }
 
@@ -471,5 +526,362 @@ func TestReactionQueueFullDrops(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "Reaction queue full; dropping a reaction update"); n != 1 {
 		t.Errorf("%d drop warnings, want 1:\n%s", n, logs.String())
+	}
+}
+
+func TestPastedImageTriesItsFullSizeViewFirst(t *testing.T) {
+	const views = "/v1/objects/0-weu-d1-0123456789abcdef0123456789abcdef/views/"
+	body := `<p><img itemtype="http://schema.skype.com/AMSImage" src="https://eu-api.asm.skype.com` + views + `imgo" alt="pasted"></p>`
+	for _, tc := range []struct {
+		fullSize          int
+		want              string
+		fullAsks, srcAsks int32
+	}{
+		{http.StatusOK, "image/png", 1, 0},
+		{http.StatusBadRequest, "image/jpeg", 1, 1},
+	} {
+		var fullAsks, srcAsks atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case views + "imgpsh_fullsize":
+				fullAsks.Add(1)
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(tc.fullSize)
+			case views + "imgo":
+				srcAsks.Add(1)
+				w.Header().Set("Content-Type", "image/jpeg")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		teams, err := msteams.NewClient(msteams.ClientConfig{UserMRI: "8:orgid:00000000-0000-0000-0000-00000000000b", SkypeToken: "skype-value",
+			Transport: toFake{srv.Listener.Addr().String()}, Logger: zerolog.Nop()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = teams.Close() })
+		parts := (&TeamsClient{Client: teams}).convertAttachments(context.Background(), &emojiBot{}, body)
+		got := ""
+		if len(parts) == 1 && parts[0].Content.Info != nil {
+			got = parts[0].Content.Info.MimeType
+		}
+		if got != tc.want || fullAsks.Load() != tc.fullAsks || srcAsks.Load() != tc.srcAsks {
+			t.Errorf("full-size view answering %d: %d parts, image type %q after %d full-size and %d src requests, want one %s image after %d and %d",
+				tc.fullSize, len(parts), got, fullAsks.Load(), srcAsks.Load(), tc.want, tc.fullAsks, tc.srcAsks)
+		}
+	}
+}
+
+func TestRepliesKeepTheirThreadAndQuote(t *testing.T) {
+	quote := `<blockquote itemtype="http://schema.skype.com/Reply" itemid="1700000000001"><p>quoted</p></blockquote>`
+	card := base64.StdEncoding.EncodeToString([]byte(`{"attachments":[{"content":{"body":[{"type":"TextBlock","text":"build done"}]}}]}`))
+	for _, tc := range []struct{ name, content string }{
+		{"card", quote + `<URIObject type="SWIFT.1"><Swift b64="` + card + `" /></URIObject>`},
+		{"text", quote + "<p>build done</p>"},
+	} {
+		data := &msteams.Message{ThreadID: "19:cards@thread.tacv2", ParentID: "1700000000000", Content: tc.content}
+		out, err := (&TeamsClient{}).convertIncomingMessage(context.Background(), nil, nil, data)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(out.Parts) != 1 || out.Parts[0].Content.Body != "build done" {
+			t.Errorf("%s: %d parts, want one with the message's text", tc.name, len(out.Parts))
+		}
+		if out.ThreadRoot == nil || *out.ThreadRoot != teamsid.MakeMessageID(data.ThreadID, data.ParentID) {
+			t.Errorf("%s: the reply left its channel thread", tc.name)
+		}
+		if out.ReplyTo == nil || out.ReplyTo.MessageID != teamsid.MakeMessageID(data.ThreadID, "1700000000001") {
+			t.Errorf("%s: the reply lost the message it quotes", tc.name)
+		}
+	}
+}
+
+func TestCardMessagesAreNeverEmpty(t *testing.T) {
+	picture := base64.StdEncoding.EncodeToString([]byte(`{"attachments":[{"content":{"body":[{"type":"Image","url":"https://example.com/chart.png","altText":"Build chart"}]}}]}`))
+	cards := `[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Meeting notes are ready"}]}}]`
+	cardList := []any{map[string]any{"content": map[string]any{"body": []any{map[string]any{"type": "TextBlock", "text": "Meeting notes are ready"}}}}}
+	for _, tc := range []struct {
+		name, content string
+		cards         any
+		body, html    string
+		htmlText      string
+	}{
+		{"a card with no rendered block", `<URIObject type="SWIFT.1"><Swift b64="` + picture + `" /></URIObject>`, nil,
+			"Card: Build chart\n\n🔗 https://example.com/chart.png",
+			`<p><b>Card:</b> Build chart</p><p>🔗 <a href="https://example.com/chart.png">https://example.com/chart.png</a></p>`, ""},
+		{"a card of the properties after the text", "<p>see below</p>", cards, "see below\n\nMeeting notes are ready", "<p>Meeting notes are ready</p>", "see below"},
+		{"the properties' cards as a list", "<p>see below</p>", cardList, "see below\n\nMeeting notes are ready", "<p>Meeting notes are ready</p>", "see below"},
+		{"a card of the properties alone", "", cards, "Meeting notes are ready", "<p>Meeting notes are ready</p>", ""},
+		{"a text with no HTML of its own, escaped", "a & b", cards, "a & b\n\nMeeting notes are ready", "<p>Meeting notes are ready</p>", "<p>a &amp; b</p>"},
+	} {
+		data := &msteams.Message{ThreadID: "19:cards@thread.tacv2", Content: tc.content, Properties: map[string]any{"cards": tc.cards}}
+		out, err := (&TeamsClient{}).convertIncomingMessage(context.Background(), nil, nil, data)
+		if err != nil || len(out.Parts) != 1 {
+			t.Fatalf("%s: %v, %+v", tc.name, err, out)
+		}
+		got := out.Parts[0].Content
+		if got.Body != tc.body || !strings.HasSuffix(got.FormattedBody, tc.html) || !strings.Contains(got.FormattedBody, tc.htmlText) || got.Format != event.FormatHTML {
+			t.Errorf("%s: body %q, html %q; want %q, html holding %q and ending in %q", tc.name, got.Body, got.FormattedBody, tc.body, tc.htmlText, tc.html)
+		}
+	}
+}
+
+func TestTextPartKeepsMentionsAndImportanceWithCards(t *testing.T) {
+	client, _, _ := newEditTestClient(t)
+	data := &msteams.Message{ThreadID: editChat, Mentions: []msteams.Mention{{UserID: editAlice}},
+		Content:    `<p><span itemscope="" itemtype="http://schema.skype.com/Mention" itemid="0">Alice Example</span> look</p>`,
+		Properties: map[string]any{"importance": "high", "cards": `[{"content":{"body":[{"type":"TextBlock","text":"Meeting notes are ready"}]}}]`}}
+	out, err := client.convertIncomingMessage(context.Background(), nil, nil, data)
+	if err != nil || len(out.Parts) != 1 {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	got := out.Parts[0].Content
+	if got.Body != "❗ Important\nAlice Example look\n\nMeeting notes are ready" || !strings.HasPrefix(got.FormattedBody, "<p><strong>❗ Important</strong></p>") {
+		t.Errorf("body %q, html %q", got.Body, got.FormattedBody)
+	}
+	if got.Mentions == nil || len(got.Mentions.UserIDs) != 1 {
+		t.Errorf("mentions %+v; want the one person mentioned", got.Mentions)
+	}
+}
+
+func TestBlankMessagesAreIgnored(t *testing.T) {
+	for name, data := range map[string]*msteams.Message{
+		"blank text marked important": {Content: "<p> </p>", Properties: map[string]any{"importance": "high"}},
+		"no text and no card":         {Content: "", Properties: map[string]any{"cards": "[]"}},
+	} {
+		data.ThreadID = "19:chat@thread.v2"
+		if out, err := (&TeamsClient{}).convertIncomingMessage(context.Background(), nil, nil, data); err != bridgev2.ErrIgnoringRemoteEvent {
+			t.Errorf("%s: %v, %+v; want it ignored, never an empty message", name, err, out)
+		}
+	}
+}
+
+func TestSharedFileLinkPartEscapesItsLink(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		file        msteams.SharedFile
+		plain, html string
+	}{
+		{"a link holding a quote and markup", msteams.SharedFile{Name: "report.pdf", ShareURL: `https://files.example.org/a"onmouseover="x<b>`},
+			`📎 report.pdf - https://files.example.org/a"onmouseover="x<b>`,
+			`📎 <a href="https://files.example.org/a&#34;onmouseover=&#34;x&lt;b&gt;">report.pdf</a>`},
+		{"a link of another scheme", msteams.SharedFile{Name: "report.pdf", ShareURL: `javascript:alert("x")`},
+			`📎 report.pdf - javascript:alert("x")`, `📎 report.pdf - javascript:alert(&#34;x&#34;)`},
+		{"a link without a host", msteams.SharedFile{Name: "report.pdf", ShareURL: "https:///report.pdf"},
+			"📎 report.pdf - https:///report.pdf", "📎 report.pdf - https:///report.pdf"},
+		{"a data link", msteams.SharedFile{Name: "report.pdf", ShareURL: `data:text/html,<b onclick="x">`},
+			`📎 report.pdf - data:text/html,<b onclick="x">`, `📎 report.pdf - data:text/html,&lt;b onclick=&#34;x&#34;&gt;`},
+		{"a link without a scheme", msteams.SharedFile{Name: "report.pdf", ShareURL: "files.example.org/report.pdf"},
+			"📎 report.pdf - files.example.org/report.pdf", "📎 report.pdf - files.example.org/report.pdf"},
+		{"the file's own address when there is no share", msteams.SharedFile{Name: "a<b>.pdf", FileURL: "http://files.example.org/a.pdf"},
+			"📎 a<b>.pdf - http://files.example.org/a.pdf", `📎 <a href="http://files.example.org/a.pdf">a&lt;b&gt;.pdf</a>`},
+		{"no link", msteams.SharedFile{Name: "report.pdf"}, "📎 report.pdf", "📎 report.pdf"},
+	} {
+		content := sharedFileLinkPart(tc.file).Content
+		if content.Body != tc.plain || content.FormattedBody != tc.html {
+			t.Errorf("%s: body %q, formatted %q; want %q and %q", tc.name, content.Body, content.FormattedBody, tc.plain, tc.html)
+		}
+	}
+}
+
+func TestCallNoticeJoinLinkIsAnHTMLAttribute(t *testing.T) {
+	const join = `https://teams.microsoft.com/l/meetup-join/19%3ameeting@thread.v2/0?context=a\b&amp`
+	plain, formatted := formatCallNotice(&msteams.Message{MessageType: "ThreadActivity/CallStarted", Content: "<p>" + join + "</p>"}, "")
+	if want := `📞 Call started - join: https://teams.microsoft.com/l/meetup-join/19%3ameeting@thread.v2/0?context=a\b&`; plain != want {
+		t.Errorf("plain %q, want %q", plain, want)
+	}
+	if want := `📞 Call started - <a href="https://teams.microsoft.com/l/meetup-join/19%3ameeting@thread.v2/0?context=a\b&amp;">Join in Teams</a>`; formatted != want {
+		t.Errorf("formatted %q, want %q", formatted, want)
+	}
+}
+
+const (
+	aliceMRI = "8:orgid:00000000-0000-0000-0000-00000000000a"
+	bobMRI   = "8:orgid:00000000-0000-0000-0000-00000000000b"
+	// Event/Call contents in the shape docs/openapi/teams-webclient.yaml EventCallContent records.
+	callStartXML = `<partlist alt =""></partlist><callEventType>callStarted</callEventType>` +
+		`<conversationStartTime>01/01/2026 12:00:00</conversationStartTime><callId>00000000-0000-4000-8000-0000000000d1</callId>`
+	callEndXML = `<ended/><partlist alt="" count="1"><part identity="` + bobMRI + `"><name>` + bobMRI + `</name>` +
+		`<displayName>Bob Example</displayName><duration>272</duration></part></partlist><callEventType>callEnded</callEventType>` +
+		`<conversationStartTime>01/01/2026 12:00:00</conversationStartTime><callId>00000000-0000-4000-8000-0000000000d1</callId>`
+)
+
+func newStarterTestClient(t *testing.T, ghosts map[string]string) (*TeamsClient, *bridgev2.Portal) {
+	t.Helper()
+	client, _ := newEmojiTestClient(t, "", "")
+	for mri, name := range ghosts {
+		if err := client.Main.br.DB.Ghost.Insert(context.Background(), &database.Ghost{ID: teamsid.MakeUserID(mri), Name: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return client, &bridgev2.Portal{Portal: &database.Portal{MXID: "!chat:example.com"}}
+}
+
+func showLiveState(client *TeamsClient, roomID id.RoomID, meeting *msteams.LiveMeeting) {
+	log := zerolog.Nop()
+	client.liveCallsLock.Lock()
+	defer client.liveCallsLock.Unlock()
+	client.keepLiveMeeting(&log, roomID, &liveCall{meeting: meeting})
+}
+
+func liveNotice(ctx context.Context, t *testing.T, client *TeamsClient, portal *bridgev2.Portal, messageType, content string) string {
+	t.Helper()
+	out, err := client.convertLiveMessage(ctx, portal, nil, &msteams.Message{MessageType: messageType, ThreadID: "19:chat@thread.v2", Content: content})
+	if err != nil || len(out.Parts) != 1 {
+		t.Fatalf("converting a %s notice: %v", messageType, err)
+	}
+	return out.Parts[0].Content.Body
+}
+
+func TestCallNoticesNameTheStarterInBothOrders(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name                     string
+		liveFirst, liveEndsFirst bool
+		wantStart                string
+	}{
+		{"live state before the start notice, it ends before the end notice", true, true, "📞 Call started by Alice Example"},
+		{"live state before the start notice, it ends after the end notice", true, false, "📞 Call started by Alice Example"},
+		{"live state after the start notice", false, true, "📞 Call started"},
+	} {
+		client, portal := newStarterTestClient(t, map[string]string{aliceMRI: "Alice Example"})
+		live := &msteams.LiveMeeting{Initiator: aliceMRI}
+		if tc.liveFirst {
+			showLiveState(client, portal.MXID, live)
+		}
+		if got := liveNotice(ctx, t, client, portal, "Event/Call", callStartXML); got != tc.wantStart {
+			t.Errorf("%s: start notice %q, want %q", tc.name, got, tc.wantStart)
+		}
+		if !tc.liveFirst {
+			showLiveState(client, portal.MXID, live)
+		}
+		if got := liveNotice(ctx, t, client, portal, "ThreadActivity/CallRecordingFinished", ""); got != "📞 Call recording finished" {
+			t.Errorf("%s: recording notice %q", tc.name, got)
+		}
+		if tc.liveEndsFirst {
+			client.syncLiveMeeting(ctx, portal, nil)
+		}
+		if got := liveNotice(ctx, t, client, portal, "Event/Call", callEndXML); got != "📞 Call ended by Alice Example" {
+			t.Errorf("%s: end notice %q, want it named", tc.name, got)
+		}
+		if got := liveNotice(ctx, t, client, portal, "ThreadActivity/CallEnded", ""); got != "📞 Call ended by Alice Example" {
+			t.Errorf("%s: a second end notice %q, want it named", tc.name, got)
+		}
+	}
+}
+
+func TestCallNoticeNamesNoStaleStarter(t *testing.T) {
+	ctx := context.Background()
+	client, portal := newStarterTestClient(t, map[string]string{aliceMRI: "Alice Example"})
+	showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+	client.syncLiveMeeting(ctx, portal, nil)
+	// The first call's end notice never comes; the next call's live state is never seen.
+	if got := liveNotice(ctx, t, client, portal, "Event/Call", callStartXML); got != "📞 Call started" {
+		t.Errorf("next call's start notice %q", got)
+	}
+	if got := liveNotice(ctx, t, client, portal, "Event/Call", callEndXML); got != "📞 Call ended" {
+		t.Errorf("next call's end notice %q, want today's text", got)
+	}
+	showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+	client.leaveLiveCalls(ctx)
+	if got := liveNotice(ctx, t, client, portal, "Event/Call", callEndXML); got != "📞 Call ended" {
+		t.Errorf("end notice after the login left its calls %q, want today's text", got)
+	}
+}
+
+func TestCallNoticeNamesOnlyTheInitiator(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		ghosts  map[string]string
+		meeting *msteams.LiveMeeting
+	}{
+		{"an organizer and no initiator", map[string]string{bobMRI: "Bob Example"}, &msteams.LiveMeeting{OrganizerID: bobMRI, TenantID: "tenant"}},
+		{"an initiator without a ghost", map[string]string{bobMRI: "Bob Example"}, &msteams.LiveMeeting{Initiator: aliceMRI}},
+		{"an initiator whose ghost has no name", map[string]string{aliceMRI: ""}, &msteams.LiveMeeting{Initiator: aliceMRI}},
+		{"an initiator whose ghost is named after its id", map[string]string{aliceMRI: stripMRIPrefix(aliceMRI)}, &msteams.LiveMeeting{Initiator: aliceMRI}},
+		{"an initiator whose ghost name holds a line break", map[string]string{aliceMRI: "Alice\n📞 Call ended"}, &msteams.LiveMeeting{Initiator: aliceMRI}},
+	} {
+		client, portal := newStarterTestClient(t, tc.ghosts)
+		showLiveState(client, portal.MXID, tc.meeting)
+		if got := liveNotice(ctx, t, client, portal, "Event/Call", callStartXML); got != "📞 Call started" {
+			t.Errorf("%s: start notice %q, want today's text", tc.name, got)
+		}
+		if got := liveNotice(ctx, t, client, portal, "Event/Call", callEndXML); got != "📞 Call ended" {
+			t.Errorf("%s: end notice %q, want today's text", tc.name, got)
+		}
+	}
+}
+
+func TestCallNoticeEscapesTheStartersName(t *testing.T) {
+	const join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting@thread.v2/0"
+	client, portal := newStarterTestClient(t, map[string]string{aliceMRI: `Alice <b>&"Co"`})
+	showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+	out, err := client.convertLiveMessage(context.Background(), portal, nil, &msteams.Message{MessageType: "ThreadActivity/CallStarted", Content: "<p>" + join + "</p>"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := out.Parts[0].Content
+	if want := `📞 Call started by Alice <b>&"Co" - join: ` + join; content.Body != want {
+		t.Errorf("body %q, want %q", content.Body, want)
+	}
+	if want := `📞 Call started by Alice &lt;b&gt;&amp;&#34;Co&#34; - <a href="` + join + `">Join in Teams</a>`; content.FormattedBody != want {
+		t.Errorf("formatted %q, want %q", content.FormattedBody, want)
+	}
+}
+
+func TestBackfilledCallNoticesKeepTodaysText(t *testing.T) {
+	ctx := context.Background()
+	client, portal := newStarterTestClient(t, map[string]string{aliceMRI: "Alice Example"})
+	showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+	for _, content := range []string{callStartXML, callEndXML} {
+		out, err := client.convertIncomingMessage(ctx, portal, nil, &msteams.Message{MessageType: "Event/Call", Content: content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := out.Parts[0].Content.Body; strings.Contains(got, "Alice") {
+			t.Errorf("backfilled notice %q names the live call's starter", got)
+		}
+	}
+	if got := liveNotice(ctx, t, client, portal, "Event/Call", callEndXML); got != "📞 Call ended by Alice Example" {
+		t.Errorf("live end notice after the backfill %q, want it named", got)
+	}
+}
+
+func TestQueuedCallNoticesAndEditsNameTheStarter(t *testing.T) {
+	ctx := context.Background()
+	client, portal := newStarterTestClient(t, map[string]string{aliceMRI: "Alice Example"})
+	showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+	started := &msteams.Message{ID: "1", ThreadID: "19:chat@thread.v2", MessageType: "Event/Call", Content: callStartXML}
+	queued := client.messageEvent(msteams.Event{Type: msteams.EventTypeCall, ThreadID: started.ThreadID, Message: started}, false)
+	out, err := queued.ConvertMessageFunc(ctx, portal, nil, queued.Data)
+	if err != nil || out.Parts[0].Content.Body != "📞 Call started by Alice Example" {
+		t.Errorf("queued start notice %+v (%v), want it named", out, err)
+	}
+	ended := &msteams.Message{ID: "1", ThreadID: started.ThreadID, MessageType: "Event/Call", Content: callEndXML}
+	edit := client.messageEvent(msteams.Event{Type: msteams.EventTypeEditMessage, ThreadID: ended.ThreadID, Message: ended}, false)
+	converted, err := edit.ConvertEditFunc(ctx, portal, nil, nil, edit.Data)
+	if err != nil || converted.AddedParts == nil || converted.AddedParts.Parts[0].Content.Body != "📞 Call ended by Alice Example" {
+		t.Errorf("queued edit into the end notice %+v (%v), want it named", converted, err)
+	}
+}
+
+func TestCallStarterIsLoggedAtDebugOnly(t *testing.T) {
+	for _, tc := range []struct {
+		level zerolog.Level
+		want  bool
+	}{{zerolog.InfoLevel, false}, {zerolog.DebugLevel, true}} {
+		var logged bytes.Buffer
+		ctx := zerolog.New(&logged).Level(tc.level).WithContext(context.Background())
+		client, portal := newStarterTestClient(t, map[string]string{aliceMRI: "Alice Example"})
+		showLiveState(client, portal.MXID, &msteams.LiveMeeting{Initiator: aliceMRI})
+		liveNotice(ctx, t, client, portal, "Event/Call", callStartXML)
+		liveNotice(ctx, t, client, portal, "Event/Call", callEndXML)
+		for _, needle := range []string{"00000000000a", "Alice Example"} {
+			if strings.Contains(logged.String(), needle) != tc.want {
+				t.Errorf("%s: %q in the log is %v, want %v: %s", tc.level, needle, !tc.want, tc.want, logged.String())
+			}
+		}
 	}
 }

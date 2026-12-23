@@ -41,8 +41,9 @@ Realtime events flow in both directions; the bridge sends and receives.
 
 - [x] Send message (`POST /messages`) with `RichText/Html` or `Text`.
 - [x] Edit message (`PUT /messages/{id}`).
-- [x] Soft delete (`POST /messages/{id}/softdelete`).
-- [x] Typing indicator (`POST /messages` with `Control/Typing`).
+- [x] Delete message (`DELETE /messages/{id}`).
+- [x] Typing indicator (`POST /messages` with `Control/Typing`, and
+  `Control/ClearTyping` when typing stops).
 - [x] Consumption horizon read marker.
 - [x] Reactions add / remove.
 - [x] Mentions wire-up at send time.
@@ -74,7 +75,9 @@ as a downloadable attachment rather than an inline player.
 - [ ] Channel read-only mode.
 - [x] Live roster and chat-name sync in both directions; invites, kicks and
   group creation from Matrix.
-- [x] Catch-up after Trouter message loss.
+- [x] Catch-up after Trouter message loss and after every reconnect, at most
+  one every five minutes; a silent socket is dropped 100 to 130 seconds after
+  its last frame.
 
 ## Phase 7: calls - mostly done
 

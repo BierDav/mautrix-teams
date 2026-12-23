@@ -1,10 +1,6 @@
 # Multi-arch mautrix-teams container image built from the pinned release source.
 FROM golang:1-bookworm AS build
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends git libolm-dev ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
-
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -24,7 +20,7 @@ ENV UID=1337 \
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      ffmpeg libolm3 gosu ca-certificates && \
+      ffmpeg gosu ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     ln -s /usr/sbin/gosu /usr/bin/su-exec
 

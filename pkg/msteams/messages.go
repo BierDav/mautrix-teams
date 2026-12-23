@@ -41,8 +41,19 @@ type SendOptions struct {
 	ClientMessageID string
 	DisplayName     string
 	Files           []ChatFile
+	// FilesJSON is a message's properties.files kept as Teams has it, sent in place of Files.
+	FilesJSON string
 	// Importance is "high" or "urgent" for a message marked important.
 	Importance string
+	// Quote is the message a reply quotes, sent as properties.qtdMsgs.
+	Quote *QuotedMessage
+}
+
+// QuotedMessage is a properties.qtdMsgs entry: the quoted message's id, its sender and its time in milliseconds.
+type QuotedMessage struct {
+	MessageID string `json:"messageId"`
+	Sender    string `json:"sender,omitempty"`
+	Time      int64  `json:"time,omitempty"`
 }
 
 // sendMessageRequest mirrors the Teams web client's POST body: a field it leaves out
@@ -99,7 +110,6 @@ func (c *Client) SendMessage(ctx context.Context, threadID, content string, opts
 	if err := c.sendMarked(ctx, "POST", endpoint, &body, opts, &resp); err != nil {
 		return "", err
 	}
-	c.MarkSent(opts.ClientMessageID)
 	if sid := normaliseID(resp.OriginalArrivalTime); sid != "" {
 		return sid, nil
 	}
@@ -111,6 +121,8 @@ var lowerImportance = map[string]string{"urgent": "high", "high": ""}
 // sendMarked sends a message or edit. Teams refuses a mark the chat or tenant
 // doesn't allow, so a refused one goes out again with the next lower mark.
 func (c *Client) sendMarked(ctx context.Context, method, endpoint string, body *sendMessageRequest, opts SendOptions, out any) error {
+	// The Trouter echo of a message or edit can beat the answer, so its id is ours from before the request.
+	c.MarkSent(body.ClientMessageID)
 	err := c.doJSON(ctx, method, endpoint, AuthSkype, body, out)
 	for errors.Is(err, ErrForbidden) && opts.Importance != "" {
 		c.log.Info().Err(err).Str("importance", opts.Importance).Msg("Teams refused the message's importance, sending it with less")
@@ -118,22 +130,33 @@ func (c *Client) sendMarked(ctx context.Context, method, endpoint string, body *
 		body.Properties = buildProperties(opts)
 		err = c.doJSON(ctx, method, endpoint, AuthSkype, body, out)
 	}
+	if err != nil {
+		c.unmarkSent(body.ClientMessageID)
+	}
 	return err
 }
 
-// buildProperties emits mentions and files as JSON strings inside the outer
-// JSON, as the web client does. A mention's itemid indexes into the inline
+// buildProperties emits mentions, files and quotes as JSON strings inside the
+// outer JSON, as the web client does. A mention's itemid indexes into the inline
 // <span itemtype=".../Mention"> tags in the content body.
 func buildProperties(opts SendOptions) any {
 	props := map[string]any{}
 	if mentions := mentionsJSON(opts.Mentions); mentions != "" {
 		props["mentions"] = mentions
 	}
-	if len(opts.Files) > 0 {
-		props["files"] = fileCardsJSON(opts.Files)
+	switch {
+	case opts.FilesJSON != "":
+		props["files"] = opts.FilesJSON
+	case len(opts.Files) > 0:
+		props["files"] = FileCardsJSON(opts.Files)
 	}
 	if opts.Importance != "" {
 		props["importance"] = opts.Importance
+	}
+	if opts.Quote != nil {
+		if quoted, err := json.Marshal([]QuotedMessage{*opts.Quote}); err == nil {
+			props["qtdMsgs"] = string(quoted)
+		}
 	}
 	if len(props) == 0 {
 		return nil
@@ -144,9 +167,10 @@ func buildProperties(opts SendOptions) any {
 func mentionsJSON(mentions []Mention) string {
 	type mentionEntry struct {
 		Type        string `json:"@type"`
-		ItemID      int    `json:"itemid"`
+		ItemID      string `json:"itemid"`
 		MRI         string `json:"mri"`
 		MentionType string `json:"mentionType"`
+		DisplayName string `json:"displayName,omitempty"`
 	}
 	entries := make([]mentionEntry, 0, len(mentions))
 	for i, m := range mentions {
@@ -155,9 +179,10 @@ func mentionsJSON(mentions []Mention) string {
 		}
 		entries = append(entries, mentionEntry{
 			Type:        "http://schema.skype.com/Mention",
-			ItemID:      i,
+			ItemID:      strconv.Itoa(i),
 			MRI:         m.UserID,
 			MentionType: "person",
+			DisplayName: m.DisplayName,
 		})
 	}
 	if len(entries) == 0 {
@@ -184,13 +209,7 @@ func (c *Client) EditMessage(ctx context.Context, threadID, messageID, newConten
 	}
 	endpoint := c.chatSvcBaseURL() + "/v1/users/ME/conversations/" + url.PathEscape(threadID) +
 		"/messages/" + url.PathEscape(messageID)
-	if err := c.sendMarked(ctx, "PUT", endpoint, &body, opts, nil); err != nil {
-		return err
-	}
-	// Claim the edit's clientmessageid so its Trouter echo (which now routes as
-	// an edit, not a reaction) doesn't bounce back as a redundant edit.
-	c.MarkSent(body.ClientMessageID)
-	return nil
+	return c.sendMarked(ctx, "PUT", endpoint, &body, opts, nil)
 }
 
 func (c *Client) DeleteMessage(ctx context.Context, threadID, messageID string) error {
@@ -202,16 +221,21 @@ func (c *Client) DeleteMessage(ctx context.Context, threadID, messageID string) 
 	return c.doJSON(ctx, "DELETE", endpoint, AuthSkype, nil, nil)
 }
 
-func (c *Client) SendTyping(ctx context.Context, threadID string) error {
+// SendTyping shows the user typing in the chat, or with typing false clears it.
+func (c *Client) SendTyping(ctx context.Context, threadID string, typing bool) error {
 	if threadID == "" {
 		return nil
+	}
+	messageType := "Control/Typing"
+	if !typing {
+		messageType = "Control/ClearTyping"
 	}
 	// Typing uses contenttype "Application/Message" - Teams silently ignores
 	// the POST when contenttype is "text" even though messagetype is correct.
 	body := map[string]string{
 		"content":     "",
 		"contenttype": "Application/Message",
-		"messagetype": "Control/Typing",
+		"messagetype": messageType,
 	}
 	endpoint := c.chatSvcBaseURL() + "/v1/users/ME/conversations/" + url.PathEscape(threadID) + "/messages"
 	return c.doJSON(ctx, "POST", endpoint, AuthSkype, body, nil)
@@ -342,26 +366,29 @@ type HistoryResult struct {
 	Messages []Message
 	Next     string
 	HasMore  bool
+	// OldestChange is the page's oldest change in milliseconds (a version, else an arrival) over every message it
+	// lists, 0 when none has one. The history lists by last change, so all that changed later is on this page or newer.
+	OldestChange int64
 }
 
 type historyResponse struct {
 	Messages []rawMessage `json:"messages"`
 	Metadata struct {
 		BackwardLink string `json:"backwardLink"`
-		SyncState    string `json:"syncState"`
 	} `json:"_metadata"`
 }
 
 type rawMessage struct {
-	ID              string         `json:"id"`
-	From            string         `json:"from"`
-	Content         string         `json:"content"`
-	ContentType     string         `json:"contenttype"`
-	MessageType     string         `json:"messagetype"`
-	ComposeTime     string         `json:"composetime"`
-	ClientMessageID string         `json:"clientmessageid"`
-	ConversationID  string         `json:"conversationLink"`
-	Properties      map[string]any `json:"properties"`
+	ID              string          `json:"id"`
+	Version         json.RawMessage `json:"version"`
+	From            string          `json:"from"`
+	Content         string          `json:"content"`
+	ContentType     string          `json:"contenttype"`
+	MessageType     string          `json:"messagetype"`
+	ComposeTime     string          `json:"composetime"`
+	ClientMessageID string          `json:"clientmessageid"`
+	ConversationID  string          `json:"conversationLink"`
+	Properties      map[string]any  `json:"properties"`
 }
 
 func (c *Client) FetchHistory(ctx context.Context, threadID string, opts HistoryOptions) (*HistoryResult, error) {
@@ -390,21 +417,56 @@ func (c *Client) FetchHistory(ctx context.Context, threadID string, opts History
 	if err := c.doJSON(ctx, "GET", endpoint, AuthSkype, nil, &raw); err != nil {
 		return nil, err
 	}
+	// An empty page with a backward link is not the end: the service can page
+	// through a stretch that holds nothing. No backward link is the end.
 	next := extractSyncStateCursor(raw.Metadata.BackwardLink)
-	if next == "" {
-		next = extractSyncStateCursor(raw.Metadata.SyncState)
-	}
 	out := &HistoryResult{
 		Next:    next,
-		HasMore: next != "" && len(raw.Messages) > 0,
+		HasMore: next != "",
 	}
-	for _, m := range raw.Messages {
+	for _, m := range newestVersions(raw.Messages) {
+		if changed := changedAt(&m); changed > 0 && (out.OldestChange == 0 || changed < out.OldestChange) {
+			out.OldestChange = changed
+		}
 		if !isChatMessage(m.MessageType) {
 			continue
 		}
 		out.Messages = append(out.Messages, convertRawMessage(&m, threadID))
 	}
 	return out, nil
+}
+
+// newestVersions keeps one entry per message id, its newest version, where the
+// id first appears; the history lists by last change and can list a message
+// once per version.
+func newestVersions(listed []rawMessage) []rawMessage {
+	kept := make([]rawMessage, 0, len(listed))
+	at := make(map[string]int, len(listed))
+	for _, m := range listed {
+		i, seen := at[m.ID]
+		switch {
+		case m.ID == "":
+			kept = append(kept, m)
+		case !seen:
+			at[m.ID] = len(kept)
+			kept = append(kept, m)
+		case changedAt(&m) > changedAt(&kept[i]):
+			kept[i] = m
+		}
+	}
+	return kept
+}
+
+// changedAt is when a message last changed, in milliseconds: its version, else
+// its arrival (the id), else 0.
+func changedAt(m *rawMessage) int64 {
+	if v, err := strconv.ParseInt(normaliseID(m.Version), 10, 64); err == nil {
+		return v
+	}
+	if v, err := strconv.ParseInt(m.ID, 10, 64); err == nil {
+		return v
+	}
+	return 0
 }
 
 func extractSyncStateCursor(link string) string {
@@ -579,21 +641,24 @@ func (c *Client) uploadAMS(ctx context.Context, threadID, name, contentType stri
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ams register: %w", withoutURL(&c.log, err))
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, fmt.Errorf("ams register: %w", ErrTokenExpired)
 	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("ams register: %d %s", resp.StatusCode, string(body))
-	}
 	var obj struct {
 		ID string `json:"id"`
 	}
-	if err := json.Unmarshal(body, &obj); err != nil || obj.ID == "" {
-		return nil, fmt.Errorf("ams register: bad response %s", string(body))
+	// The error reaches the room, so the answer's body goes to a capped debug line only.
+	if resp.StatusCode >= 400 || json.Unmarshal(body, &obj) != nil || obj.ID == "" {
+		c.log.Debug().Int("status", resp.StatusCode).Str("body", loggableBody(body[:min(len(body), maxLoggedBodyBytes)])).
+			Msg("AMS answered an upload's register with no object id")
+		return nil, fmt.Errorf("ams register: status %d without an object id", resp.StatusCode)
+	}
+	if !IsAMSObjectID(obj.ID) {
+		return nil, errors.New("ams register: the answer's object id has no AMS object id's shape")
 	}
 
 	put, err := http.NewRequestWithContext(ctx, "PUT", base+"/v1/objects/"+obj.ID+"/content/"+uploadView, bytes.NewReader(data))
@@ -661,6 +726,10 @@ func (c *Client) isAMSHost(u *url.URL) bool {
 	if u.Scheme != "https" {
 		return false
 	}
+	return hasAMSHostSuffix(host)
+}
+
+func hasAMSHostSuffix(host string) bool {
 	for _, suffix := range amsHostSuffixes {
 		if strings.HasSuffix(host, suffix) {
 			return true
@@ -684,18 +753,19 @@ func (c *Client) fetchAMS(ctx context.Context, attachmentURL, skype string, limi
 	req.Header.Set("User-Agent", c.cfg.UserAgent)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("ams fetch: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized && authed {
-		return nil, "", fmt.Errorf("ams fetch %s: %w", attachmentURL, ErrTokenExpired)
+		return nil, "", fmt.Errorf("ams fetch: %w", ErrTokenExpired)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", ErrNotFound
 	}
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, "", fmt.Errorf("ams fetch %s: %d %s", attachmentURL, resp.StatusCode, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxLoggedBodyBytes))
+		c.log.Debug().Int("status", resp.StatusCode).Str("body", loggableBody(body)).Msg("AMS refused a fetch")
+		return nil, "", fmt.Errorf("ams fetch: status %d", resp.StatusCode)
 	}
 	data, err := readAtMost(resp.Body, limit)
 	if err != nil {
@@ -717,18 +787,29 @@ func readAtMost(body io.Reader, limit int64) ([]byte, error) {
 
 const maxCustomEmojiSize = 1 << 20
 
-func (c *Client) FetchCustomEmoji(ctx context.Context, objectID string) ([]byte, string, error) {
-	pattern := firstNonEmpty(c.cfg.Endpoints.CustomEmojiURL, DefaultCustomEmojiURL)
-	if pattern == "" {
-		return nil, "", ErrNoCustomEmojiURL
-	}
+// FetchCustomEmoji fetches the picture of an organisation's own emoji from src, the address its message gives, when
+// that names the same object on a Teams media host, else, or when that fails, from this login's regional media service.
+func (c *Client) FetchCustomEmoji(ctx context.Context, objectID, src string) ([]byte, string, error) {
 	if !IsCustomEmojiID(objectID) {
 		return nil, "", fmt.Errorf("%w: %q", ErrCustomEmojiID, objectID)
 	}
+	address, regional := c.customEmojiURL(objectID, src), c.regionalCustomEmojiURL(objectID)
+	data, mimeType, err := c.fetchCustomEmoji(ctx, address)
+	if err == nil || address == regional || ctx.Err() != nil {
+		return data, mimeType, err
+	}
+	data, mimeType, regionalErr := c.fetchCustomEmoji(ctx, regional)
+	if regionalErr != nil {
+		return nil, "", fmt.Errorf("%w; then the regional address: %w", err, regionalErr)
+	}
+	return data, mimeType, nil
+}
+
+func (c *Client) fetchCustomEmoji(ctx context.Context, address string) ([]byte, string, error) {
 	var data []byte
 	err := c.withSkypeRetry(ctx, func(skype string) error {
 		var err error
-		data, _, err = c.fetchAMS(ctx, strings.ReplaceAll(pattern, "<id>", objectID), skype, maxCustomEmojiSize)
+		data, _, err = c.fetchAMS(ctx, address, skype, maxCustomEmojiSize)
 		return err
 	})
 	if errors.Is(err, ErrTooLarge) {
@@ -745,12 +826,48 @@ func (c *Client) FetchCustomEmoji(ctx context.Context, objectID string) ([]byte,
 	}
 }
 
+// customEmojiURL rebuilds src only when its path is exactly this object's view: the picture is kept bridge-wide under
+// objectID, so a dot segment, an escape or a slash in the view must never let a message name another object.
+func (c *Client) customEmojiURL(objectID, src string) string {
+	if u, err := url.Parse(src); err == nil && u.Scheme == "https" && u.User == nil && u.RawQuery == "" && hasAMSHostSuffix(u.Hostname()) {
+		if view, ok := strings.CutPrefix(u.EscapedPath(), "/v1/objects/"+objectID+"/views/"); ok && isCustomEmojiView(view) {
+			return "https://" + u.Host + "/v1/objects/" + objectID + "/views/" + view
+		}
+	}
+	return c.regionalCustomEmojiURL(objectID)
+}
+
+func (c *Client) regionalCustomEmojiURL(objectID string) string {
+	if pattern := c.cfg.Endpoints.CustomEmojiURL; pattern != "" {
+		return strings.ReplaceAll(pattern, "<id>", objectID)
+	}
+	return firstNonEmpty(c.amsBaseURL(), c.cfg.Endpoints.AMSBase, DefaultAMSBase) + "/v1/objects/" + objectID + "/views/imgt2_anim"
+}
+
 func IsCustomEmojiID(objectID string) bool {
-	if objectID == "" || len(objectID) > 128 {
+	return IsAMSObjectID(objectID)
+}
+
+// IsAMSObjectID reports whether id has an AMS object id's shape, letters, digits and dashes up to 128 of them, so no
+// dot segment, slash, quote or bracket reaches a URL or an attribute through it.
+func IsAMSObjectID(id string) bool {
+	if id == "" || len(id) > 128 {
 		return false
 	}
-	for _, c := range []byte(objectID) {
+	for _, c := range []byte(id) {
 		if !(c == '-' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCustomEmojiView(view string) bool {
+	if view == "" || len(view) > 64 {
+		return false
+	}
+	for _, c := range []byte(view) {
+		if !(c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
 			return false
 		}
 	}
@@ -808,10 +925,10 @@ func (c *Client) fetchSharedFileViaGraph(ctx context.Context, f SharedFile) ([]b
 	// must drop Authorization on that cross-host hop, which net/http does.
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("graph shares: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
-	return readDownload(resp, "graph shares", maxDownloadSize)
+	return c.readDownload(resp, "graph shares", maxDownloadSize)
 }
 
 func (c *Client) fetchSharePointFile(ctx context.Context, f SharedFile) ([]byte, string, error) {
@@ -835,15 +952,15 @@ func (c *Client) fetchSharePointFile(ctx context.Context, f SharedFile) ([]byte,
 	req.Header.Set("User-Agent", c.cfg.UserAgent)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("sharepoint fetch: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
-	return readDownload(resp, "sharepoint fetch "+endpoint, maxDownloadSize)
+	return c.readDownload(resp, "sharepoint fetch", maxDownloadSize)
 }
 
 const maxDownloadSize = 256 << 20
 
-func readDownload(resp *http.Response, what string, limit int64) ([]byte, string, error) {
+func (c *Client) readDownload(resp *http.Response, what string, limit int64) ([]byte, string, error) {
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return nil, "", fmt.Errorf("%s: %w", what, ErrTokenExpired)
@@ -851,7 +968,9 @@ func readDownload(resp *http.Response, what string, limit int64) ([]byte, string
 		return nil, "", fmt.Errorf("%s: %w", what, ErrNotFound)
 	case resp.StatusCode >= 400:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, "", fmt.Errorf("%s: %d %s", what, resp.StatusCode, string(body))
+		c.log.Debug().Str("what", what).Str("path", resp.Request.URL.Path).Int("status", resp.StatusCode).
+			Str("body", loggableBody(body)).Msg("A download was refused")
+		return nil, "", fmt.Errorf("%s: status %d", what, resp.StatusCode)
 	}
 	data, err := readAtMost(resp.Body, limit)
 	if err != nil {
@@ -1005,9 +1124,12 @@ func parsePropertiesFiles(props map[string]any) []SharedFile {
 	return out
 }
 
-// parsePropertiesMentions decodes properties.mentions. The slice index must
-// match the inline span itemid, so non-person entries (bots, @channel) are kept
-// as empty-MRI placeholders rather than dropped, which would shift the indices.
+// maxMentions bounds the itemid an incoming mention entry may name, since the
+// itemid sizes the list.
+const maxMentions = 1024
+
+// parsePropertiesMentions decodes properties.mentions into a list indexed by the inline span's itemid: each entry
+// at its own itemid, else at its place in the list. Channel and everyone entries keep their thread id for the reader.
 func parsePropertiesMentions(props map[string]any) []Mention {
 	if len(props) == 0 {
 		return nil
@@ -1035,14 +1157,29 @@ func parsePropertiesMentions(props map[string]any) []Mention {
 		data = b
 	}
 	var entries []struct {
-		MRI string `json:"mri"`
+		ItemID json.RawMessage `json:"itemid"`
+		MRI    string          `json:"mri"`
 	}
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return nil
 	}
-	out := make([]Mention, len(entries))
+	var out []Mention
 	for i, e := range entries {
-		out[i] = Mention{UserID: e.MRI}
+		at := i
+		if itemID := normaliseID(e.ItemID); itemID != "" {
+			n, err := strconv.Atoi(itemID)
+			if err != nil {
+				continue
+			}
+			at = n
+		}
+		if at < 0 || at >= maxMentions {
+			continue
+		}
+		if at >= len(out) {
+			out = append(out, make([]Mention, at+1-len(out))...)
+		}
+		out[at] = Mention{UserID: e.MRI}
 	}
 	return out
 }

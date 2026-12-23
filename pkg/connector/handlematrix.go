@@ -17,15 +17,20 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"html"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -51,6 +56,10 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	if !t.IsLoggedIn() {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
+	return t.sendToTeams(ctx, msg)
+}
+
+func (t *TeamsClient) sendToTeams(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
 	threadID := teamsid.ParsePortalID(msg.Portal.ID)
 	if threadID == "" {
 		return nil, errors.New("invalid portal id")
@@ -58,7 +67,8 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	opts := msteams.SendOptions{
 		DisplayName: t.UserLogin.Metadata.(*UserLoginMetadata).DisplayName,
 	}
-	replyPrefix := ""
+	var replyTo string
+	var replyFrom networkid.UserID
 	if isTeamsChannelThread(threadID) && msg.ThreadRoot != nil {
 		// Channels: route the message into the Teams thread via the
 		// ";messageid=<root>" conversation-id suffix.
@@ -73,21 +83,27 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	if msg.ReplyTo != nil {
 		if _, replyMsg, ok := teamsid.ParseMessageID(msg.ReplyTo.ID); ok {
 			if msg.ThreadRoot == nil || msg.ReplyTo.ID != msg.ThreadRoot.ID {
-				replyPrefix = t.teamsReplyBlockquote(ctx, replyMsg, msg.ReplyTo.SenderID)
+				replyTo, replyFrom = replyMsg, msg.ReplyTo.SenderID
 			}
 		}
 	} else if msg.ThreadRoot != nil && !isTeamsChannelThread(threadID) {
 		// Non-channel thread with no explicit reply target: fall back to
 		// quoting the thread root so Teams users see the context.
 		if _, rootMsg, ok := teamsid.ParseMessageID(msg.ThreadRoot.ID); ok {
-			replyPrefix = t.teamsReplyBlockquote(ctx, rootMsg, msg.ThreadRoot.SenderID)
+			replyTo, replyFrom = rootMsg, msg.ThreadRoot.SenderID
 		}
 	}
+	replyPrefix := ""
+	if replyTo != "" {
+		replyPrefix, opts.Quote = t.teamsReplyBlockquote(ctx, msg.Portal, replyTo, replyFrom)
+	}
 
-	content := ""
+	content, media := "", ""
+	var files []msteams.ChatFile
 	switch msg.Content.MsgType {
 	case event.MsgImage, event.MsgFile, event.MsgVideo, event.MsgAudio:
-		media, files, err := t.matrixMediaToTeams(ctx, msg)
+		var err error
+		media, files, err = t.matrixMediaToTeams(ctx, msg)
 		if err != nil {
 			return nil, failedSend(err)
 		}
@@ -95,7 +111,7 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		if captioned.GetCaption() != "" {
 			opts.Importance = takeImportance(&captioned)
 		}
-		caption, mentions := t.captionToTeams(&captioned)
+		caption, mentions := t.captionToTeams(ctx, &captioned)
 		content = media + caption
 		opts.ContentType = "html"
 		opts.Mentions = mentions
@@ -103,14 +119,14 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	default:
 		text := *msg.Content
 		opts.Importance = takeImportance(&text)
-		body, ct, mentions := t.matrixContentToTeams(&text)
+		body, ct, mentions := t.matrixContentToTeams(ctx, &text)
 		content = body
 		opts.ContentType = ct
 		opts.Mentions = mentions
 	}
 	if replyPrefix != "" {
 		if opts.ContentType == "text" {
-			content = "<p>" + html.EscapeString(content) + "</p>"
+			content = htmlParagraph(html.EscapeString(content))
 			opts.ContentType = "html"
 		}
 		content = replyPrefix + content
@@ -125,6 +141,7 @@ func (t *TeamsClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			ID:        teamsid.MakeMessageID(threadID, id),
 			SenderID:  teamsid.MakeUserID(t.UserMRI),
 			Timestamp: teamsArrivalTime(id),
+			Metadata:  editMetadata(ctx, sentEditRecord(replyTo, replyFrom, media, files)),
 		},
 	}, nil
 }
@@ -180,16 +197,17 @@ func (t *TeamsClient) matrixMediaToTeams(ctx context.Context, msg *bridgev2.Matr
 	if err != nil {
 		return "", nil, fmt.Errorf("upload to ams: %w", err)
 	}
+	src, objectID := html.EscapeString(att.URL), html.EscapeString(att.ID)
 	switch {
 	case strings.HasPrefix(contentType, "image/"):
 		return fmt.Sprintf(
 			`<p><img itemscope="image" style="vertical-align:bottom" src="%s" alt="%s" itemtype="http://schema.skype.com/AMSImage" id="%s" itemid="%s" href="%s" target-src="%s"></p>`,
-			att.URL, html.EscapeString(name), att.ID, att.ID, att.URL, att.URL,
+			src, html.EscapeString(name), objectID, objectID, src, src,
 		), nil, nil
 	case strings.HasPrefix(contentType, "video/"):
 		return videoTagHTML(att.URL, name, msg.Content.Info), nil, nil
 	}
-	return fmt.Sprintf(`<a href="%s">Voice message</a>`, att.URL), nil, nil
+	return `<a href="` + src + `">Voice message</a>`, nil, nil
 }
 
 func (t *TeamsClient) uploadFile(ctx context.Context, threadID, name string, data []byte) (*msteams.ChatFile, error) {
@@ -246,7 +264,7 @@ func videoTagHTML(url, name string, info *event.FileInfo) string {
 	}
 	return fmt.Sprintf(
 		`<video src="%s" itemscope="" itemtype="http://schema.skype.com/AMSVideo"%s>%s</video>`,
-		url, attrs, html.EscapeString(name),
+		html.EscapeString(url), attrs, html.EscapeString(name),
 	)
 }
 
@@ -254,17 +272,7 @@ func (t *TeamsClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matrix
 	if !t.IsLoggedIn() {
 		return bridgev2.ErrNotLoggedIn
 	}
-	threadID, messageID, ok := teamsid.ParseMessageID(msg.EditTarget.ID)
-	if !ok {
-		return errors.New("invalid message id")
-	}
-	newContent := *msg.Content
-	if msg.Content.NewContent != nil {
-		newContent = *msg.Content.NewContent
-	}
-	importance := takeImportance(&newContent)
-	content, contentType, mentions := t.matrixContentToTeams(&newContent)
-	return failedSend(t.Client.EditMessage(ctx, threadID, messageID, content, msteams.SendOptions{ContentType: contentType, Mentions: mentions, Importance: importance}))
+	return t.editInTeams(ctx, msg)
 }
 
 func (t *TeamsClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
@@ -371,14 +379,19 @@ func (t *TeamsClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 }
 
 func (t *TeamsClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
-	if !t.IsLoggedIn() || !msg.IsTyping || !t.Main.Config.Presence.SendTyping() {
+	if !t.IsLoggedIn() {
 		return nil
 	}
+	return t.typingToTeams(ctx, msg)
+}
+
+// typingToTeams shows a Matrix user's typing in Teams and clears it when they stop.
+func (t *TeamsClient) typingToTeams(ctx context.Context, msg *bridgev2.MatrixTyping) error {
 	threadID := teamsid.ParsePortalID(msg.Portal.ID)
-	if threadID == "" {
+	if threadID == "" || !t.Main.Config.Presence.SendTyping() {
 		return nil
 	}
-	return t.Client.SendTyping(ctx, threadID)
+	return t.Client.SendTyping(ctx, threadID, msg.IsTyping)
 }
 
 func (t *TeamsClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
@@ -422,9 +435,9 @@ func (t *TeamsClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.
 }
 
 // matrixContentToTeams returns (body, contentType, mentions) for an outbound
-// Matrix message. Ghost-MXID mentions are rewritten inline to <at> tags and
-// also collected for properties.mentions so Teams sends a real notification.
-func (t *TeamsClient) matrixContentToTeams(content *event.MessageEventContent) (body, contentType string, mentions []msteams.Mention) {
+// Matrix message. Pills, and a plain text's m.mentions, become mention spans and
+// are collected for properties.mentions so Teams sends a real notification.
+func (t *TeamsClient) matrixContentToTeams(ctx context.Context, content *event.MessageEventContent) (body, contentType string, mentions []msteams.Mention) {
 	if content == nil {
 		return "", "text", nil
 	}
@@ -432,23 +445,93 @@ func (t *TeamsClient) matrixContentToTeams(content *event.MessageEventContent) (
 		converted, ms := t.matrixHTMLToTeams(content.FormattedBody)
 		return converted, "html", ms
 	}
-	if content.Mentions != nil && len(content.Mentions.UserIDs) > 0 {
-		for _, mxid := range content.Mentions.UserIDs {
-			if mri, ok := t.mxidToMRI(mxid); ok {
-				mentions = append(mentions, msteams.Mention{UserID: mri})
-			}
-		}
+	if content.Mentions == nil {
+		return content.Body, "text", nil
 	}
-	return content.Body, "text", mentions
+	return t.plainMentionsToTeams(ctx, content.Body, content.Mentions.UserIDs)
 }
 
-func (t *TeamsClient) captionToTeams(content *event.MessageEventContent) (string, []msteams.Mention) {
+// mentionAt is where a plain text names a mentioned person: bytes start to end, the mention's index.
+type mentionAt struct{ start, end, index int }
+
+// plainMentionsToTeams gives a plain text's m.mentions the form a pill gets: each Teams person's display name, at
+// its first place in the text as a whole word, becomes their mention span. A name not in the text mentions without
+// one, and a text with no span stays plain.
+func (t *TeamsClient) plainMentionsToTeams(ctx context.Context, text string, mxids []id.UserID) (string, string, []msteams.Mention) {
+	var mentions []msteams.Mention
+	var spans []mentionAt
+	for _, mxid := range mxids {
+		mri, ok := t.mxidToMRI(mxid)
+		if !ok || slices.ContainsFunc(mentions, func(m msteams.Mention) bool { return m.UserID == mri }) {
+			continue
+		}
+		var name string
+		if ghost, err := t.Main.br.GetGhostByID(ctx, teamsid.MakeUserID(mri)); err == nil && ghost != nil {
+			name = ghost.Name
+		}
+		if start, found := wholeWordAt(text, name, spans); found {
+			spans = append(spans, mentionAt{start, start + len(name), len(mentions)})
+		}
+		mentions = append(mentions, msteams.Mention{UserID: mri, DisplayName: name})
+	}
+	if len(spans) == 0 {
+		return text, "text", mentions
+	}
+	slices.SortFunc(spans, func(a, b mentionAt) int { return cmp.Compare(a.start, b.start) })
+	var out strings.Builder
+	last := 0
+	for _, s := range spans {
+		out.WriteString(html.EscapeString(text[last:s.start]))
+		out.WriteString(mentionSpan(s.index, html.EscapeString(text[s.start:s.end])))
+		last = s.end
+	}
+	out.WriteString(html.EscapeString(text[last:]))
+	return htmlParagraph(out.String()), "html", mentions
+}
+
+// htmlParagraph is text already escaped for HTML as one paragraph whose line breaks show.
+func htmlParagraph(escaped string) string {
+	return "<p>" + strings.ReplaceAll(escaped, "\n", "<br>") + "</p>"
+}
+
+// wholeWordAt finds the first place of name in text that no letter or digit touches and no earlier span holds.
+func wholeWordAt(text, name string, taken []mentionAt) (int, bool) {
+	if name == "" {
+		return 0, false
+	}
+	for from := 0; from < len(text); {
+		i := strings.Index(text[from:], name)
+		if i < 0 {
+			return 0, false
+		}
+		start, end := from+i, from+i+len(name)
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		after, _ := utf8.DecodeRuneInString(text[end:])
+		free := !slices.ContainsFunc(taken, func(s mentionAt) bool { return start < s.end && s.start < end })
+		if !isWordRune(before) && !isWordRune(after) && free {
+			return start, true
+		}
+		from = start + 1
+	}
+	return 0, false
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// mentionSpan is the inline mark of mention index in a Teams message, around its already escaped name.
+func mentionSpan(index int, nameHTML string) string {
+	return `<span itemscope="" itemtype="http://schema.skype.com/Mention" itemid="` + strconv.Itoa(index) + `">` + nameHTML + `</span>`
+}
+
+func (t *TeamsClient) captionToTeams(ctx context.Context, content *event.MessageEventContent) (string, []msteams.Mention) {
 	if content.GetCaption() == "" {
 		return "", nil
 	}
-	body, contentType, mentions := t.matrixContentToTeams(content)
+	body, contentType, mentions := t.matrixContentToTeams(ctx, content)
 	if contentType == "text" {
-		body = "<p>" + html.EscapeString(body) + "</p>"
+		body = htmlParagraph(html.EscapeString(body))
 	}
 	return body, mentions
 }
@@ -456,22 +539,23 @@ func (t *TeamsClient) captionToTeams(content *event.MessageEventContent) (string
 func (t *TeamsClient) matrixHTMLToTeams(in string) (string, []msteams.Mention) {
 	out := msteams.MatrixToTeamsHTML(in)
 	var mentions []msteams.Mention
-	out = matrixToUserPattern.ReplaceAllStringFunc(out, func(match string) string {
-		sub := matrixToUserPattern.FindStringSubmatch(match)
+	out = anchorPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := anchorPattern.FindStringSubmatch(match)
 		if len(sub) != 3 {
 			return match
 		}
-		mxid, name := id.UserID(sub[1]), sub[2]
-		mri, ok := t.mxidToMRI(mxid)
+		pill, err := id.ParseMatrixURIOrMatrixToURL(html.UnescapeString(sub[1]))
+		if err != nil || pill.UserID() == "" {
+			return match
+		}
+		name := sub[2]
+		mri, ok := t.mxidToMRI(pill.UserID())
 		if !ok {
 			return match
 		}
 		idx := len(mentions)
-		mentions = append(mentions, msteams.Mention{UserID: mri})
-		return fmt.Sprintf(
-			`<span itemscope="" itemtype="http://schema.skype.com/Mention" itemid="%d">%s</span>`,
-			idx, name,
-		)
+		mentions = append(mentions, msteams.Mention{UserID: mri, DisplayName: html.UnescapeString(name)})
+		return mentionSpan(idx, name)
 	})
 	return out, mentions
 }
@@ -510,9 +594,9 @@ func isTeamsChannelThread(threadID string) bool {
 }
 
 // teamsReplyBlockquote builds the <blockquote itemtype=".../Reply"> preamble
-// that Teams clients recognise as an inline reply. Display name falls back
-// to the raw MRI when the ghost lookup misses.
-func (t *TeamsClient) teamsReplyBlockquote(ctx context.Context, parentTeamsID string, parentSender networkid.UserID) string {
+// that Teams clients recognise as an inline reply, and its properties.qtdMsgs
+// entry. Display name falls back to the raw MRI when the ghost lookup misses.
+func (t *TeamsClient) teamsReplyBlockquote(ctx context.Context, portal *bridgev2.Portal, parentTeamsID string, parentSender networkid.UserID) (string, *msteams.QuotedMessage) {
 	mri := teamsid.ParseUserID(parentSender)
 	name := mri
 	if ghost, err := t.Main.br.GetGhostByID(ctx, parentSender); err == nil && ghost != nil {
@@ -520,10 +604,75 @@ func (t *TeamsClient) teamsReplyBlockquote(ctx context.Context, parentTeamsID st
 			name = ghost.Name
 		}
 	}
+	quoted := &msteams.QuotedMessage{MessageID: parentTeamsID, Sender: mri}
+	if ms, err := strconv.ParseInt(parentTeamsID, 10, 64); err == nil {
+		quoted.Time = ms
+	}
+	quotedID := html.EscapeString(parentTeamsID)
 	return fmt.Sprintf(
-		`<blockquote itemscope="" itemtype="http://schema.skype.com/Reply" itemid=%q><strong itemprop="mri" itemid=%q>%s</strong><span itemprop="time" itemid=%q></span><p itemprop="preview">…</p></blockquote>`,
-		parentTeamsID, mri, html.EscapeString(name), parentTeamsID,
-	)
+		`<blockquote itemscope="" itemtype="http://schema.skype.com/Reply" itemid="%s"><strong itemprop="mri" itemid="%s">%s</strong><span itemprop="time" itemid="%s"></span><p itemprop="preview">%s</p></blockquote>`,
+		quotedID, html.EscapeString(mri), html.EscapeString(name), quotedID, html.EscapeString(t.quotePreview(ctx, portal, parentTeamsID)),
+	), quoted
+}
+
+// maxQuotePreview is how many characters of the quoted text Teams writes into a reply quote.
+const maxQuotePreview = 200
+
+// quotePreview is the quoted message's text as Teams previews it in a reply quote, read from its Matrix event:
+// whitespace collapsed and cut to maxQuotePreview, a camera or a page for a picture or file without text, else empty.
+func (t *TeamsClient) quotePreview(ctx context.Context, portal *bridgev2.Portal, teamsID string) string {
+	quoted, err := t.Main.br.DB.Message.GetFirstPartByID(ctx, portal.Receiver, teamsid.MakeMessageID(teamsid.ParsePortalID(portal.ID), teamsID))
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to look up the quoted message for its preview")
+		return ""
+	}
+	if quoted == nil || quoted.MXID == "" {
+		return ""
+	}
+	evt, err := t.Main.br.Bot.GetEvent(ctx, portal.MXID, quoted.MXID)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Couldn't read the quoted message for its preview")
+		return ""
+	}
+	content, ok := evt.Content.Parsed.(*event.MessageEventContent)
+	if !ok {
+		return ""
+	}
+	if edited := latestEdit(evt); edited != nil {
+		content = edited
+	}
+	content.RemoveReplyFallback()
+	text := content.Body
+	switch content.MsgType {
+	case event.MsgImage, event.MsgFile, event.MsgVideo, event.MsgAudio:
+		text = content.GetCaption()
+	}
+	if runes := []rune(strings.Join(strings.Fields(text), " ")); len(runes) > 0 {
+		return string(runes[:min(len(runes), maxQuotePreview)])
+	}
+	switch content.MsgType {
+	case event.MsgImage:
+		return "📷"
+	case event.MsgFile:
+		return "📄"
+	}
+	return ""
+}
+
+// latestEdit is the new content of an event's newest edit as the homeserver bundles it (the spec's m.replace
+// aggregation), when the original's sender made it in the original's type, so never an encrypted one; else nil.
+func latestEdit(evt *event.Event) *event.MessageEventContent {
+	edit := evt.Unsigned.Relations.GetLatestEdit()
+	if edit == nil || edit.Sender != evt.Sender || edit.Type != evt.Type {
+		return nil
+	}
+	if err := edit.Content.ParseRaw(edit.Type); err != nil && !errors.Is(err, event.ErrContentAlreadyParsed) {
+		return nil
+	}
+	if content, ok := edit.Content.Parsed.(*event.MessageEventContent); ok {
+		return content.NewContent
+	}
+	return nil
 }
 
 func (t *TeamsClient) mxidToMRI(mxid id.UserID) (string, bool) {
@@ -534,6 +683,6 @@ func (t *TeamsClient) mxidToMRI(mxid id.UserID) (string, bool) {
 	return teamsid.ParseUserID(nwid), true
 }
 
-// matrixToUserPattern catches matrix.to user anchors regardless of attribute
-// order (Element puts class= before href=).
-var matrixToUserPattern = regexp.MustCompile(`(?is)<a\s+[^>]*?href=["']https?://matrix\.to/#/(@[^"':/]+:[^"':/]+)["'][^>]*>([^<]*)</a>`)
+// anchorPattern catches a text-only anchor and its href regardless of attribute
+// order (Element puts class= before href=); mautrix's URI parser decides pills.
+var anchorPattern = regexp.MustCompile(`(?is)<a\s+(?:[^>]*?\s)?href=["']([^"']*)["'][^>]*>([^<]*)</a>`)

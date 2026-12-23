@@ -96,8 +96,17 @@ func (t *TeamsClient) syncChats(ctx context.Context) {
 		Msg("Synced chats from Teams")
 	if cfg.Presence.SyncTeamsPresence {
 		t.subscribePresence(ctx, chats)
+		go t.runPresenceRenewal(ctx)
 	}
 	t.syncLiveMeetings(ctx, chats)
+}
+
+func (t *TeamsClient) runPresenceRenewal(ctx context.Context) {
+	if t.presenceRenewal != nil {
+		t.presenceRenewal(ctx)
+		return
+	}
+	t.Client.PresenceRenewalLoop(ctx)
 }
 
 func (t *TeamsClient) queueChatResync(chat *msteams.Chat, info *bridgev2.ChatInfo) {
@@ -130,7 +139,7 @@ func (t *TeamsClient) resyncChats(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	chats, err := t.Client.ListChats(ctx)
 	if err != nil {
-		log.Err(err).Msg("Failed to list chats for resync after message loss")
+		log.Err(err).Msg("Failed to list chats for a resync after a Trouter gap")
 		return
 	}
 	queued := 0
@@ -152,7 +161,7 @@ func (t *TeamsClient) resyncChats(ctx context.Context) {
 		})
 		queued++
 	}
-	log.Info().Int("queued", queued).Int("chats", len(chats)).Msg("Queued chat resync after Trouter message loss")
+	log.Info().Int("queued", queued).Int("chats", len(chats)).Msg("Queued chat resync after a Trouter reconnect or message loss")
 	t.syncLiveMeetings(ctx, chats)
 }
 

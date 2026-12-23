@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -140,7 +141,7 @@ func (c *Client) trouterRegisterOnce(ctx context.Context, endpoint string) (*tro
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("trouter /v4/a: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
@@ -148,7 +149,7 @@ func (c *Client) trouterRegisterOnce(ctx context.Context, endpoint string) (*tro
 		return nil, ErrTokenExpired
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("trouter /v4/a: %d %s", resp.StatusCode, string(body))
+		return nil, c.statusRefusal("trouter /v4/a", resp.StatusCode, body)
 	}
 	var info trouterInfo
 	if err := json.Unmarshal(body, &info); err != nil {
@@ -187,17 +188,18 @@ func (c *Client) trouterSession(ctx context.Context, info *trouterInfo, endpoint
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("socket.io session: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("socket.io session: %d %s", resp.StatusCode, string(body))
+		return "", c.statusRefusal("socket.io session", resp.StatusCode, body)
 	}
 	// Body shape: "<sid>:<heartbeat>:<close>:websocket,xhr-polling"
 	parts := strings.SplitN(string(body), ":", 2)
 	if parts[0] == "" {
-		return "", fmt.Errorf("socket.io session: empty sid in %q", string(body))
+		c.log.Debug().Str("body", loggableBody(body)).Msg("socket.io session answer without a sid")
+		return "", errors.New("socket.io session: empty sid in the answer")
 	}
 	return parts[0], nil
 }
@@ -243,22 +245,65 @@ func trouterCommonQuery(info *trouterInfo, endpoint string, conNum uint64) url.V
 const (
 	trouterFirstWait = 5 * time.Second
 	trouterMaxWait   = 5 * time.Minute
+	// Three answered pings missed: a socket this quiet is dead or deaf, though TCP has not said so.
+	trouterSilenceLimit = 100 * time.Second
 )
+
+// trouterSilentError ends a session that sent no frame for longer than trouterSilenceLimit.
+type trouterSilentError struct{ silent time.Duration }
+
+func (e *trouterSilentError) Error() string {
+	return fmt.Sprintf("no frame for %s", e.silent)
+}
+
+// trouterRegistrationError ends a session whose registration failed at step (connect or renewal): unregistered,
+// its socket stays up but receives no pushes.
+type trouterRegistrationError struct {
+	step string
+	err  error
+}
+
+func (e *trouterRegistrationError) Error() string {
+	return "registration at " + e.step + ": " + e.err.Error()
+}
+
+func (e *trouterRegistrationError) Unwrap() error { return e.err }
+
+// registrarStatusError is a registrar's answer other than 2xx to one app's registration.
+type registrarStatusError struct {
+	app    string
+	status int
+}
+
+func (e *registrarStatusError) Error() string {
+	return fmt.Sprintf("registrar %s: %d", e.app, e.status)
+}
+
+// trouterTick is one ping tick of a session: the reason to end it, or nil once the ping went out.
+func trouterTick(now, lastFrame time.Time, ping func() error) error {
+	if silent := now.Sub(lastFrame); silent > trouterSilenceLimit {
+		return &trouterSilentError{silent: silent}
+	}
+	if err := ping(); err != nil {
+		return fmt.Errorf("ping write: %w", err)
+	}
+	return nil
+}
 
 // runTrouter is the long-running goroutine that drains the WS, sends pings,
 // and reconnects on failure. Returns when the Client is torn down or gives up on its credentials.
 func (c *Client) runTrouter(conn *websocket.Conn, info *trouterInfo, endpoint string) {
 	defer c.wg.Done()
 	wait := trouterFirstWait
-	for {
-		up, err := c.trouterSession1(conn, info, endpoint)
+	for reconnected := false; ; reconnected = true {
+		up, err := c.trouterSession1(conn, info, endpoint, reconnected)
 		conn.Close(websocket.StatusNormalClosure, "")
 		if c.stopCtx.Err() != nil {
 			return
 		}
-		if err != nil {
-			c.log.Warn().Err(err).Msg("Trouter session ended; reconnecting")
-		}
+		c.logTrouterSessionEnd(err)
+		// A session that came up registered, so a failure after it (a renewal refused included) retries on the short
+		// wait; a registration refused at connect ends the session before it is up, so a failing registrar keeps it.
 		if up {
 			wait = trouterFirstWait
 		}
@@ -269,6 +314,23 @@ func (c *Client) runTrouter(conn *websocket.Conn, info *trouterInfo, endpoint st
 			}
 			return
 		}
+	}
+}
+
+func (c *Client) logTrouterSessionEnd(err error) {
+	var silent *trouterSilentError
+	var unregistered *trouterRegistrationError
+	var refused *registrarStatusError
+	switch {
+	case errors.As(err, &silent):
+		c.log.Warn().Int64("silent_s", int64(silent.silent/time.Second)).Msg("Trouter silent too long; reconnecting")
+	case errors.As(err, &unregistered) && errors.As(err, &refused):
+		c.log.Warn().Str("step", unregistered.step).Str("app", refused.app).Int("status", refused.status).
+			Msg("Trouter registration failed; reconnecting")
+	case errors.As(err, &unregistered):
+		c.log.Warn().Str("step", unregistered.step).Msg("Trouter registration failed; reconnecting")
+	case err != nil:
+		c.log.Warn().Err(err).Msg("Trouter session ended; reconnecting")
 	}
 }
 
@@ -295,23 +357,28 @@ func (c *Client) trouterReconnect(endpoint string, wait time.Duration) (*websock
 	}
 }
 
-func (c *Client) trouterSession1(conn *websocket.Conn, info *trouterInfo, endpoint string) (up bool, err error) {
-	ctx, cancel := context.WithCancel(c.stopCtx)
-	defer cancel()
+// trouterSession1 drains one socket until it fails, falls silent or the client stops; after a reconnect, the session
+// coming up asks for a chat resync, for what the gap between the sockets missed.
+func (c *Client) trouterSession1(conn *websocket.Conn, info *trouterInfo, endpoint string, reconnected bool) (up bool, err error) {
+	ctx, cancel := context.WithCancelCause(c.stopCtx)
+	defer cancel(nil)
+	var lastFrame atomic.Int64
+	lastFrame.Store(c.trouterNow().UnixNano())
 
-	// Ping ticker. Sent on socket.io message channel #5.
+	// Ping ticker, sent on socket.io message channel #5; a silent socket or a failed ping ends the session.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		t := time.NewTicker(trouterPingInterval)
-		defer t.Stop()
+		ticks, stop := c.trouterTicks(trouterPingInterval)
+		defer stop()
+		ping := func() error { return c.trouterSendSequential(ctx, conn, `{"name":"ping"}`) }
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
-				if err := c.trouterSendSequential(ctx, conn, `{"name":"ping"}`); err != nil {
-					c.log.Debug().Err(err).Msg("Trouter ping write failed")
+			case <-ticks:
+				if cause := trouterTick(c.trouterNow(), time.Unix(0, lastFrame.Load()), ping); cause != nil {
+					cancel(cause)
 					return
 				}
 			}
@@ -319,18 +386,21 @@ func (c *Client) trouterSession1(conn *websocket.Conn, info *trouterInfo, endpoi
 	}()
 
 	// Re-registration ticker. Reuses the open socket; only the registrar
-	// POST refreshes (it doesn't drop the WS).
+	// POST refreshes (it doesn't drop the WS). A failed renewal ends the session.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		t := time.NewTicker(time.Duration(trouterRegistrationTTL-60) * time.Second)
-		defer t.Stop()
+		ticks, stop := c.trouterTicks(time.Duration(trouterRegistrationTTL-60) * time.Second)
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
-				_ = c.trouterRegisterTransports(ctx, info.SURL, endpoint)
+			case <-ticks:
+				if err := c.trouterRegisterTransports(ctx, info.SURL, endpoint); err != nil {
+					cancel(&trouterRegistrationError{step: "renewal", err: err})
+					return
+				}
 			}
 		}
 	}()
@@ -338,24 +408,35 @@ func (c *Client) trouterSession1(conn *websocket.Conn, info *trouterInfo, endpoi
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
+			if cause := context.Cause(ctx); ctx.Err() != nil && c.stopCtx.Err() == nil {
+				return up, cause
+			}
 			return up, err
 		}
+		lastFrame.Store(c.trouterNow().UnixNano())
 		if typ != websocket.MessageText {
 			continue
 		}
-		if by := c.handleTrouterFrame(ctx, conn, info, endpoint, data); by != "" && !up {
+		by, err := c.handleTrouterFrame(ctx, conn, info, endpoint, data)
+		if err != nil {
+			return up, err
+		}
+		if by != "" && !up {
 			up = true
 			c.log.Debug().Str("by", by).Msg("Trouter session confirmed up")
+			if reconnected {
+				c.requestResync()
+			}
 		}
 	}
 }
 
 // handleTrouterFrame decodes one socket.io v0.9 frame. Format
 // "{type}:{id?}{+?}:{endpoint?}:{payload?}" - 1=connect, 2=heartbeat,
-// 3=ephemeral, 5=sequential, 6=ack.
-func (c *Client) handleTrouterFrame(ctx context.Context, conn *websocket.Conn, info *trouterInfo, endpoint string, frame []byte) (upBy string) {
+// 3=ephemeral, 5=sequential, 6=ack. A failed registration at connect is the session's end.
+func (c *Client) handleTrouterFrame(ctx context.Context, conn *websocket.Conn, info *trouterInfo, endpoint string, frame []byte) (upBy string, err error) {
 	if len(frame) == 0 {
-		return ""
+		return "", nil
 	}
 	c.log.Trace().Str("kind", string(frame[:1])).Int("len", len(frame)).Msg("Trouter frame")
 	switch frame[0] {
@@ -363,13 +444,13 @@ func (c *Client) handleTrouterFrame(ctx context.Context, conn *websocket.Conn, i
 		c.log.Debug().Msg("Trouter session up; authenticating and registering transports")
 		if err := c.trouterSendAuth(ctx, conn, info); err != nil {
 			c.log.Warn().Err(err).Msg("Trouter authenticate write failed")
-			return ""
+			return "", nil
 		}
 		if err := c.trouterSendActive(ctx, conn, true); err != nil {
 			c.log.Debug().Err(err).Msg("Trouter user.activity failed")
 		}
 		if err := c.trouterRegisterTransports(ctx, info.SURL, endpoint); err != nil {
-			c.log.Warn().Err(err).Msg("Trouter transport registration failed")
+			return "", &trouterRegistrationError{step: "connect", err: err}
 		}
 		// Presence subscriptions name the socket address, which changes here.
 		go c.renewPresence(ctx)
@@ -379,7 +460,7 @@ func (c *Client) handleTrouterFrame(ctx context.Context, conn *websocket.Conn, i
 		if payload := payloadAfter3Colons(frame); payload != nil {
 			c.handleTrouterRequest(ctx, conn, payload)
 		}
-		return "request"
+		return "request", nil
 	case '5':
 		// Trouter redelivers event frames that aren't acked.
 		if id := socketIOAckID(frame); id != "" {
@@ -390,12 +471,12 @@ func (c *Client) handleTrouterFrame(ctx context.Context, conn *websocket.Conn, i
 		}
 	case '6':
 		if _, args, _ := bytes.Cut(payloadAfter3Colons(frame), []byte("+")); bytes.Equal(args, []byte(`["pong"]`)) {
-			return "pong"
+			return "pong", nil
 		}
 	default:
 		c.log.Debug().Str("frame_prefix", string(frame[:1])).Int("len", len(frame)).Msg("Trouter: unknown frame")
 	}
-	return ""
+	return "", nil
 }
 
 func socketIOAckID(frame []byte) string {
@@ -456,7 +537,8 @@ func (c *Client) handleTrouterRequest(ctx context.Context, conn *websocket.Conn,
 	}
 	body, err := gunzipBase64(req.Body)
 	if err != nil {
-		c.log.Warn().Err(err).Str("url", req.URL).Msg("Trouter: dropped a gzipped body that didn't unpack")
+		c.log.Warn().Err(err).Msg("Trouter: dropped a gzipped body that didn't unpack")
+		c.log.Debug().Str("url", req.URL).Msg("Trouter: the request whose body didn't unpack")
 		return
 	}
 	c.dispatchTrouterRequest(req.URL, body)
@@ -464,10 +546,30 @@ func (c *Client) handleTrouterRequest(ctx context.Context, conn *websocket.Conn,
 
 func (c *Client) trouterReply(req *trouterRequest) map[string]any {
 	reply := map[string]any{"id": req.ID, "status": 200, "body": ""}
+	if !strings.Contains(req.URL, "/callAgent/") {
+		return reply
+	}
 	if call := c.callForCallback(req.URL); call != nil && strings.HasSuffix(req.URL, "/call/acceptance/") {
 		reply["headers"], reply["body"] = call.acceptanceReply(req.Headers)
+	} else if headers := callAgentEcho(req.Headers); len(headers) > 0 {
+		reply["headers"] = headers
 	}
 	return reply
+}
+
+// callAgentEcho is the header echo of every callAgent callback reply, the
+// acceptance's included: the ids the request carried, its MS-CV one level deeper.
+func callAgentEcho(requestHeaders map[string]string) map[string]string {
+	headers := map[string]string{}
+	for _, name := range []string{"X-Microsoft-Skype-Chain-ID", "X-Microsoft-Skype-Message-ID", "trouter-request"} {
+		if v := requestHeaders[name]; v != "" {
+			headers[name] = v
+		}
+	}
+	if cv := requestHeaders["MS-CV"]; cv != "" {
+		headers["MS-CV"] = cv + ".0"
+	}
+	return headers
 }
 
 func gunzipBase64(s string) ([]byte, error) {
@@ -504,10 +606,7 @@ func (c *Client) handleTrouterEvent(payload []byte) {
 	}
 	if ev.Name == "trouter.message_loss" {
 		c.log.Warn().Msg("Trouter signalled message_loss; requesting chat resync")
-		select {
-		case c.resyncNeeded <- struct{}{}:
-		default:
-		}
+		c.requestResync()
 	}
 }
 
@@ -533,7 +632,7 @@ func (c *Client) dispatchTrouterRequest(reqURL string, body []byte) {
 	case strings.Contains(reqURL, "/NGCallManagerWin"),
 		strings.Contains(reqURL, "/SkypeSpacesWeb"):
 		c.handleRingFrame(body)
-	case strings.Contains(reqURL, "/callAgent"):
+	case strings.Contains(reqURL, "/callAgent/"):
 		if call := c.callForCallback(reqURL); call != nil {
 			call.handleCallback(reqURL, body)
 			return
@@ -686,13 +785,10 @@ func (c *Client) shouldEmitRing(callID string) bool {
 	return true
 }
 
-// handleCallAgentFrame turns a raw Trouter callAgent frame into an
-// EventTypeCall so the connector can post a notice into the right portal.
-// Frame URL pattern: ".../callAgent/<callId>/<userMri>/conversation/<event>".
-// Body shape varies by event; we parse the few fields we need (state +
-// conversation id + initiator) and log the raw payload for diagnostics.
+// handleCallAgentFrame turns a Trouter callAgent frame (".../callAgent/<callId>/<userMri>/conversation/<event>")
+// into an EventTypeCall for its portal. It logs only the ids, at debug: the body carries the subject, the join link
+// and names.
 func (c *Client) handleCallAgentFrame(reqURL string, body []byte) {
-	c.log.Info().Str("url", reqURL).Bytes("body", body).Msg("Trouter callAgent frame")
 	var env struct {
 		ConversationID  string `json:"conversationId"`
 		ConversationURL string `json:"conversationUrl"`
@@ -708,6 +804,9 @@ func (c *Client) handleCallAgentFrame(reqURL string, body []byte) {
 		JoinURL string `json:"joinUrl"`
 	}
 	_ = json.Unmarshal(body, &env)
+	c.log.Debug().Str("url", reqURL).Str("call_id", env.CallID).Str("state", env.State).
+		Str("conversation", env.ConversationID).Str("initiator", env.Initiator.MRI).Str("caller", env.Caller.MRI).
+		Msg("Trouter callAgent frame")
 	threadID := env.ConversationID
 	if threadID == "" {
 		threadID = teamsThreadFromURL(env.ConversationURL)
@@ -830,10 +929,10 @@ func (c *Client) handleEventMessage(resourceType string, raw json.RawMessage) {
 			c.emit(Event{Type: EventTypeCallTranscript, ThreadID: threadID, CallID: callID, Timestamp: ParseTeamsTime(r.ComposeTime)}, r.IMDisplayName)
 		}
 		return
-	case "Text", "RichText", "RichText/Html", "RichText/Media_GenericFile",
-		"RichText/Media_Card", "RichText/Media_FlikMsg":
-	default:
-		c.log.Debug().Str("message_type", r.MessageType).Str("thread", threadID).Msg("Trouter: ignoring unsupported message type")
+	}
+	// Live takes what history takes, so no message exists in backfill alone.
+	if !isChatMessage(r.MessageType) {
+		c.log.Debug().Str("message_type", r.MessageType).Msg("Trouter: ignoring unsupported message type")
 		return
 	}
 	// A content edit is marked by properties.edittime (skypeeditedid is unset on
@@ -1213,6 +1312,14 @@ func (c *Client) trouterSendActive(ctx context.Context, conn *websocket.Conn, ac
 // chatsvc reuses our endpoint id rather than minting a new one.
 func (c *Client) trouterRegisterTransports(ctx context.Context, surl, endpoint string) error {
 	if err := c.ensureFreshTokens(ctx, true, true); err != nil {
+		if ctx.Err() == nil {
+			ev := c.log.Warn().Str("step", "token refresh").Str("error_class", tokenErrorClass(err))
+			var status *StatusError
+			if errors.As(err, &status) {
+				ev = ev.Int("status", status.Status)
+			}
+			ev.Msg("Trouter registration could not refresh its tokens")
+		}
 		return fmt.Errorf("refresh tokens for registrar: %w", err)
 	}
 	type registration struct {
@@ -1237,6 +1344,11 @@ func (c *Client) trouterRegisterTransports(ctx context.Context, surl, endpoint s
 	}
 	registrar = firstNonEmpty(c.registrarURLForTest, registrar)
 	var firstErr error
+	fail := func(app registration, err error) {
+		if firstErr == nil && app.appID == messagingAppID {
+			firstErr = err
+		}
+	}
 	for _, app := range apps {
 		description := map[string]any{
 			"appId":             app.appID,
@@ -1264,9 +1376,7 @@ func (c *Client) trouterRegisterTransports(ctx context.Context, surl, endpoint s
 		raw, _ := json.Marshal(body)
 		req, err := http.NewRequestWithContext(ctx, "POST", registrar, bytes.NewReader(raw))
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			fail(app, err)
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -1279,22 +1389,46 @@ func (c *Client) trouterRegisterTransports(ctx context.Context, surl, endpoint s
 		req.Header.Set("User-Agent", c.cfg.UserAgent)
 		resp, err := c.http.Do(req)
 		if err != nil {
+			err = withoutURL(&c.log, err)
 			c.log.Warn().Err(err).Str("app", app.appID).Msg("Trouter registrar request failed")
-			if firstErr == nil {
-				firstErr = err
-			}
+			fail(app, err)
 			continue
 		}
-		drained, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		drained, _ := io.ReadAll(io.LimitReader(resp.Body, maxLoggedBodyBytes))
 		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			c.log.Warn().Int("status", resp.StatusCode).Str("app", app.appID).Bytes("body", drained).Msg("Trouter registrar non-2xx")
-			if firstErr == nil {
-				firstErr = fmt.Errorf("registrar %s: %d", app.appID, resp.StatusCode)
-			}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			c.log.Warn().Int("status", resp.StatusCode).Str("app", app.appID).Msg("Trouter registrar non-2xx")
+			c.log.Debug().Str("app", app.appID).Str("body", loggableBody(drained)).Msg("Trouter registrar non-2xx body")
+			fail(app, &registrarStatusError{app: app.appID, status: resp.StatusCode})
 		}
 	}
 	return firstErr
+}
+
+// messagingAppID is the registrar app that carries chat events. Only its failure fails a registration: a calling
+// app's refusal is logged and tried again at the next one.
+const messagingAppID = "TeamsCDLWebWorker"
+
+// maxLoggedBodyBytes caps the part of an error answer's body a debug line shows.
+const maxLoggedBodyBytes = 512
+
+// loggableBody is an answer's body for a debug line: a run of invalid bytes and each control or bidi character
+// become "?", so it is never longer than the body (strings.Map alone would write 3 bytes per invalid byte).
+func loggableBody(body []byte) string {
+	return strings.Map(func(r rune) rune {
+		if ControlOrBidi(r) {
+			return '?'
+		}
+		return r
+	}, strings.ToValidUTF8(string(body), "?"))
+}
+
+// tokenErrorClass names a token failure for a log line that must hold no part of a token or of an answer.
+func tokenErrorClass(err error) string {
+	if IsCredentialError(err) {
+		return "credential refused"
+	}
+	return "refresh failed"
 }
 
 // generateCorrelationVector returns a correlation-vector base for the "cv"
