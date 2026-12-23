@@ -70,7 +70,6 @@ func (e *CallFailedError) Error() string {
 
 type Call struct {
 	c           *Client
-	ic3         string
 	endpoints   callingEndpoints
 	surl        string
 	endpointID  string
@@ -365,13 +364,12 @@ func (c *Client) newCall(ctx context.Context, threadID string) (*Call, error) {
 	if surl == nil || *surl == "" {
 		return nil, errors.New("trouter is not connected")
 	}
-	ic3, err := c.scopedToken(ctx, &c.ic3Auth, c.RefreshIC3Token)
-	if err != nil {
+	// Only fails early where no IC3 token can be had; each request takes its own.
+	if _, err := c.scopedToken(ctx, &c.ic3Auth, c.RefreshIC3Token); err != nil {
 		return nil, fmt.Errorf("ic3 token: %w", err)
 	}
 	return &Call{
 		c:           c,
-		ic3:         ic3,
 		endpoints:   endpoints,
 		surl:        *surl,
 		endpointID:  newUUIDv4(),
@@ -595,17 +593,8 @@ func newMediaLegID() string {
 // With only the HTTP acknowledgement Teams timed out (408/10056); the web
 // client acknowledges in its Trouter response to call/acceptance instead.
 func (call *Call) acceptanceReply(requestHeaders map[string]string) (map[string]string, string) {
-	headers := map[string]string{}
-	for _, name := range []string{"X-Microsoft-Skype-Chain-ID", "X-Microsoft-Skype-Message-ID", "trouter-request"} {
-		if v := requestHeaders[name]; v != "" {
-			headers[name] = v
-		}
-	}
-	if cv := requestHeaders["MS-CV"]; cv != "" {
-		headers["MS-CV"] = cv + ".0"
-	}
 	body, _ := json.Marshal(map[string]any{"callAcceptanceAcknowledgement": map[string]any{"links": call.acceptanceLinks()}})
-	return headers, string(body)
+	return callAgentEcho(requestHeaders), string(body)
 }
 
 // acceptanceLinks are the callbacks the web client names when it accepts a
@@ -637,16 +626,34 @@ func (call *Call) post(ctx context.Context, url, messageID string, migration boo
 	return call.request(ctx, http.MethodPost, url, messageID, migration, body, out)
 }
 
+// request sends a call-control request with the IC3 token current at that
+// moment, as a call can outlive the token it started with; a 401 refreshes
+// the token once and sends the request again.
 func (call *Call) request(ctx context.Context, method, url, messageID string, migration bool, body, out any) (http.Header, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
+	hdr, err := call.send(ctx, method, url, messageID, migration, raw, out)
+	if errors.Is(err, ErrTokenExpired) {
+		if rerr := call.c.RefreshIC3Token(ctx); rerr != nil {
+			return nil, fmt.Errorf("ic3 refresh after 401: %w", rerr)
+		}
+		hdr, err = call.send(ctx, method, url, messageID, migration, raw, out)
+	}
+	return hdr, err
+}
+
+func (call *Call) send(ctx context.Context, method, url, messageID string, migration bool, raw []byte, out any) (http.Header, error) {
+	ic3, err := call.c.scopedToken(ctx, &call.c.ic3Auth, call.c.RefreshIC3Token)
+	if err != nil {
+		return nil, fmt.Errorf("ic3 token: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+call.ic3)
+	req.Header.Set("Authorization", "Bearer "+ic3)
 	req.Header.Set("X-Skypetoken", call.c.skypeTokenValue())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-microsoft-skype-chain-id", call.chainID)
@@ -661,12 +668,16 @@ func (call *Call) request(ctx context.Context, method, url, messageID string, mi
 	}
 	resp, err := call.c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, withoutURL(&call.c.log, err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		call.c.log.Debug().Str("body", loggableBody(data)).Msg("A call request was refused for its token")
+		return nil, ErrTokenExpired
+	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%d %s", resp.StatusCode, data)
+		return nil, call.c.statusRefusal("call request", resp.StatusCode, data)
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -732,7 +743,8 @@ func (call *Call) handle(cb callCallback) (ended bool, reason error) {
 		select {
 		case call.answers <- cb:
 		default:
-			call.c.log.Warn().Str("path", cb.path).Msg("Dropping an answer to a media renegotiation nobody waits for")
+			call.c.log.Warn().Str("class", callbackClass(cb.path)).Msg("Dropping an answer to a media renegotiation nobody waits for")
+			call.c.log.Debug().Str("path", cb.path).Msg("The dropped answer's callback path")
 		}
 	case n != nil && n.Links.MediaAnswer != "":
 		call.queueRenegotiation(Renegotiation{Offer: n.MediaContent.Blob, answerURL: n.Links.MediaAnswer, legID: n.MediaContent.MediaLegID})
@@ -1004,7 +1016,8 @@ func (call *Call) handleCallback(reqURL string, body []byte) {
 	select {
 	case call.callbacks <- callCallback{path: path, body: body}:
 	default:
-		call.c.log.Warn().Str("path", path).Msg("Call callback queue full; dropping")
+		call.c.log.Warn().Str("class", callbackClass(path)).Msg("Call callback queue full; dropping")
+		call.c.log.Debug().Str("path", path).Msg("The dropped call callback's path")
 	}
 }
 
@@ -1272,6 +1285,22 @@ func (c *Client) callForCallback(reqURL string) *Call {
 
 func isEndPath(path string) bool {
 	return path == "call/end/" || path == "conversation/conversationEnd/"
+}
+
+// callbackClasses are the callback paths a call tells apart, the general ones last.
+var callbackClasses = []string{
+	"call/mediaAnswer", "call/rejection", "call/end/", "conversation/addParticipant", "conversation/admit",
+	"conversation/removeParticipant", "conversation/conversationEnd/", "call/", "conversation/",
+}
+
+// callbackClass names a callback path by its fixed class for logs above debug, since the path can carry ids.
+func callbackClass(path string) string {
+	for _, class := range callbackClasses {
+		if strings.HasPrefix(path, class) {
+			return class
+		}
+	}
+	return "other"
 }
 
 func insertPath(u, suffix string) string {

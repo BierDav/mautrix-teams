@@ -46,7 +46,7 @@ participant's camera shows in Element Call.
 | Videos (with transcoding)                     | yes             | yes             |
 | Voice messages                                | yes             | yes             |
 | AMS file attachments (chat-service hosted)    | -               | yes             |
-| SharePoint/OneDrive file attachments          | chats only      | yes             |
+| SharePoint/OneDrive file attachments          | yes             | yes             |
 | Media captions                                | yes             | yes             |
 | Typing indicators                             | yes             | yes             |
 | Read receipts                                 | yes             | -               |
@@ -73,6 +73,8 @@ participant's camera shows in Element Call.
 | Raised hands and mute in meetings             | yes             | yes             |
 | Each Teams voice on its own tile (meetings)   | -               | experimental    |
 | Upcoming meeting notice (opt-in)              | -               | yes             |
+| Today's and tomorrow's agenda (opt-in)        | -               | yes             |
+| Meeting reminders (opt-in)                    | -               | yes             |
 | Meeting transcripts (after the meeting)       | -               | yes             |
 | Join any meeting by link or code              | yes             | -               |
 | Create a meeting to invite people to          | yes             | -               |
@@ -136,7 +138,10 @@ Arch users can build the AUR-style PKGBUILD under `packaging/arch/`.
    and run `login`. Pick **Work or school account** or **Personal Microsoft
    account** and visit the Microsoft login URL the bot prints. After consent,
    all your DMs, groups, channels and team spaces appear in your Matrix
-   account.
+   account. If your tenant blocks this device-code sign-in, a work or school
+   account signs in through the browser instead: run `login auth_code`, sign
+   in at the link the bot gives, then paste back the address of the blank
+   page the browser lands on.
 
 ### Several accounts
 
@@ -191,6 +196,9 @@ A single admin-token can be minted with
 See `pkg/connector/example-config.yaml` for the full set of options. Notable
 knobs:
 
+- `backfill.enabled` - history backfill is mautrix-go's own setting, in the
+  main config's `backfill` section beside `max_initial_messages`, not under
+  `network`; it is off by default
 - `sync_channels`, `sync_meeting_chats`, `sync_system_threads` -
   enable/disable specific Teams thread classes at startup
 - `mark_deleted_as_edit` - keep redacted messages as `(deleted)` placeholders
@@ -202,6 +210,18 @@ knobs:
 - `calls.meeting_transcripts` - post the transcript of a meeting Teams
   transcribed to its room once the meeting ends, quoted and as a WebVTT
   file, in a thread under the notice of the call's end (on by default)
+- `calls.meeting_agenda` - keep a pinned agenda of what is still ahead today
+  and tomorrow in your room with the bridge bot (off by default). Each login
+  changes its own with `meeting-notices agenda on` or `off`. A Teams meeting
+  shows its title and organiser, any other event its time and "Busy"; a
+  meeting moved without a Teams push shows at the next hourly calendar read
+- `calls.meeting_reminder_minutes` - remind you this many minutes (1-60)
+  before each Teams meeting, in its chat's room when that room is yours alone,
+  else in your room with the bot (0, the default, is off). Each login sets its
+  own with `meeting-notices reminder <minutes>` or `reminder off`. A reminder
+  whose meeting has started is not posted; if the homeserver forgot the send
+  across a restart (Synapse keeps it 30 to 60 minutes), it may come twice. A
+  reminder can be missed while the Teams calendar cannot be read
 
 ## Calls with Element Call
 
@@ -300,6 +320,10 @@ Graph v1.0 description, regenerated with
   at a time. Calls in encrypted rooms aren't supported. The chat of a
   meeting hosted by a personal account or another organisation isn't
   reachable for a guest, so only its call is bridged.
+- **Edits from Matrix** send the message's quote, pictures and files again,
+  since a Teams edit replaces the whole message. The bridge keeps them for
+  your own messages from this version on; an edit of an older message, or of
+  one holding a card, is refused with a notice, so edit that one in Teams.
 - **Out of office and resetting the status** go through Microsoft Graph and
   need the `MailboxSettings.ReadWrite` and `Presence.ReadWrite` permissions
   on the Teams sign-in; the bridge says so when Microsoft refuses.
@@ -310,11 +334,6 @@ Graph v1.0 description, regenerated with
   `<hex>_<name>` keys, but Teams's renderer only draws bubble graphics for
   emoji that exist in its own catalog. Anything outside the catalog shows as
   the raw hex on the Teams side.
-- **Files in channels**: files sent from Matrix to a chat are stored in the
-  sender's OneDrive "Microsoft Teams Chat Files" folder and shared with the
-  chat's members, as Teams does. Channels keep their files in the team's
-  SharePoint site instead, which the bridge doesn't upload to yet, so a file
-  sent to a channel portal is refused with a notice.
 - **Ghost ids of non-work accounts**: consumer and Skype users get ghost ids
   with `:` replaced by `_`, so a Skype name that itself contains `_` can't be
   mapped back. Work accounts (`8:orgid:`) are unaffected.

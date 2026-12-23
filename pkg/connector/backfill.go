@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/rs/zerolog"
@@ -31,10 +32,23 @@ import (
 
 var _ bridgev2.BackfillingNetworkAPI = (*TeamsClient)(nil)
 
+// maxIdlePages bounds a run of history pages that add nothing (empty, filtered
+// or repeated) in a fetch that found messages. The cursor is kept, so a backward backfill resumes there.
+const maxIdlePages = 3
+
+// maxEmptyPages ends the backfill after that many pages in a row that add nothing to a fetch that found none: a
+// chain of empty pages with ever new links is never followed without end.
+const maxEmptyPages = 10
+
 func (t *TeamsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if !t.IsLoggedIn() {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
+	return t.pageHistory(ctx, params)
+}
+
+// pageHistory reads the chat's history back from params.Cursor, page by page.
+func (t *TeamsClient) pageHistory(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	threadID := teamsid.ParsePortalID(params.Portal.ID)
 	target := params.Count
 	if target <= 0 {
@@ -48,6 +62,8 @@ func (t *TeamsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	newestBridged := newestBridgedSeq(params)
 	hasMore := false
 	var newestFirst []*bridgev2.BackfillMessage
+	seen := map[string]struct{}{}
+	idlePages := 0
 	for len(newestFirst) < target {
 		pageSize := target - len(newestFirst)
 		if pageSize > 200 {
@@ -60,17 +76,25 @@ func (t *TeamsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			}
 			return nil, err
 		}
-		reachedBridged := false
+		added := 0
 		for i := range result.Messages {
 			m := &result.Messages[i]
 			if alreadyBridged(m.ID, newestBridged) {
-				reachedBridged = true
 				continue
 			}
+			// The history lists newest change first, so a message's first sighting is its newest version.
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
 			if bm := t.wrapBackfillMessage(ctx, params.Portal, m); bm != nil {
 				newestFirst = append(newestFirst, bm)
+				added++
 			}
 		}
+		// Once a page's changes reach back to the newest bridged message, every older page is bridged; an old
+		// message edited since sorts to the top and must not end a catch-up early.
+		reachedBridged := newestBridged > 0 && result.OldestChange > 0 && result.OldestChange <= newestBridged
 		hasMore = result.HasMore && !reachedBridged
 		if !hasMore {
 			break
@@ -83,12 +107,26 @@ func (t *TeamsClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			break
 		}
 		cursor = result.Next
+		if added == 0 {
+			idlePages++
+		} else {
+			idlePages = 0
+		}
+		if idlePages == maxIdlePages && len(newestFirst) > 0 {
+			break
+		}
+		if idlePages == maxEmptyPages {
+			zerolog.Ctx(ctx).Debug().Int("pages", idlePages).Msg("Ending the backfill after a run of history pages that hold nothing")
+			hasMore = false
+			break
+		}
 	}
 
-	out := make([]*bridgev2.BackfillMessage, len(newestFirst))
-	for i, bm := range newestFirst {
-		out[len(newestFirst)-1-i] = bm
-	}
+	// An edited old message comes early in a history listed by last change;
+	// bridgev2 cuts off and sends the batch in time order.
+	out := newestFirst
+	slices.Reverse(out)
+	slices.SortStableFunc(out, func(a, b *bridgev2.BackfillMessage) int { return a.Timestamp.Compare(b.Timestamp) })
 	return &bridgev2.FetchMessagesResponse{
 		Messages: out,
 		Cursor:   networkid.PaginationCursor(cursor),
@@ -135,11 +173,11 @@ func (t *TeamsClient) wrapBackfillMessage(ctx context.Context, portal *bridgev2.
 		},
 		ID:        teamsid.MakeMessageID(m.ThreadID, m.ID),
 		Timestamp: m.Created,
-		Reactions: t.backfillReactionsFor(ctx, m),
+		Reactions: backfillReactionsFor(m),
 	}
 }
 
-func (t *TeamsClient) backfillReactionsFor(ctx context.Context, m *msteams.Message) []*bridgev2.BackfillReaction {
+func backfillReactionsFor(m *msteams.Message) []*bridgev2.BackfillReaction {
 	if len(m.Reactions) == 0 {
 		return nil
 	}
@@ -148,16 +186,14 @@ func (t *TeamsClient) backfillReactionsFor(ctx context.Context, m *msteams.Messa
 		if r.UserID == "" || r.Type == "" {
 			continue
 		}
-		emoji, extra := t.reactionEmoji(ctx, r.Type)
 		out = append(out, &bridgev2.BackfillReaction{
 			Timestamp: r.Time,
 			Sender: bridgev2.EventSender{
 				Sender:      teamsid.MakeUserID(r.UserID),
 				SenderLogin: teamsid.MakeUserLoginID(r.UserID),
 			},
-			EmojiID:      networkid.EmojiID(r.Type),
-			Emoji:        emoji,
-			ExtraContent: extra,
+			EmojiID: networkid.EmojiID(r.Type),
+			Emoji:   msteams.DecodeReactionKey(r.Type),
 		})
 	}
 	return out

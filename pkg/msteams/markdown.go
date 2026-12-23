@@ -16,9 +16,12 @@
 package msteams
 
 import (
+	"cmp"
 	htmlpkg "html"
 	"io"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,13 +37,15 @@ func HTMLToMatrix(body string) (plain, htmlOut string) {
 }
 
 type AMSAttachment struct {
-	URL      string
-	AltText  string
-	IsImage  bool
-	IsVideo  bool
-	Width    int
-	Height   int
-	Duration time.Duration
+	URL string
+	// OriginalURL is a pasted image's full-size view, tried before URL; empty for other attachments.
+	OriginalURL string
+	AltText     string
+	IsImage     bool
+	IsVideo     bool
+	Width       int
+	Height      int
+	Duration    time.Duration
 }
 
 var (
@@ -51,6 +56,8 @@ var (
 	// separate image part.
 	stickerImgRegex  = regexp.MustCompile(`(?is)<img[^>]+itemtype=["']http://schema\.skype\.com/(?:Sticker|Giphy|FlikMsgPreview|VideoMsg)["'][^>]*>`)
 	inlineEmojiRegex = regexp.MustCompile(`(?is)<img[^>]+itemtype=["']http://schema\.skype\.com/(?:Emoji|EmojiAsImage)["'][^>]*>`)
+	customEmojiRegex = regexp.MustCompile(`(?is)<img[^>]+itemtype=["']http://schema\.skype\.com/CustomEmoji["'][^>]*>`)
+	attrItemIDRegex  = regexp.MustCompile(`(?i)\bitemid=["']([^"']+)["']`)
 	amsFileRegex     = regexp.MustCompile(`(?is)<URIObject[^>]+type=["']File\.[^"']+["'][^>]*>.*?</URIObject>`)
 	// amsAnchorRegex catches Teams voice messages and other anchor-wrapped
 	// attachments: <a href=".../v1/objects/<id>/views/original">Voice message</a>.
@@ -84,6 +91,35 @@ var (
 	codeBlockPara   = regexp.MustCompile(`(?is)<p\b[^>]*itemtype=["']http://schema\.skype\.com/CodeBlockEditor["'][^>]*>\s*(?:&nbsp;|&#160;|\s)*</p>`)
 )
 
+// originalImageURL is the imgpsh_fullsize view, the image as uploaded, of an AMS image whose src is its reduced
+// imgo JPEG; "" when src is already that view or no AMS object URL.
+func originalImageURL(src string) string {
+	u, err := url.Parse(src)
+	if err != nil || u.Scheme != "https" || !hasAMSHostSuffix(u.Hostname()) {
+		return ""
+	}
+	escaped := u.EscapedPath()
+	i := strings.Index(escaped, "/v1/objects/")
+	if i < 0 {
+		return ""
+	}
+	id, _, _ := strings.Cut(escaped[i+len("/v1/objects/"):], "/")
+	if id == "" {
+		return ""
+	}
+	original := "https://" + u.Host + escaped[:i] + "/v1/objects/" + id + "/views/imgpsh_fullsize"
+	if original == src {
+		return ""
+	}
+	return original
+}
+
+// CarriesStickerOrFileLink reports whether ExtractAMSAttachments reads a part from body's sticker-like pictures or
+// from a file link outside a file object: parts the bridge cannot send to Teams again.
+func CarriesStickerOrFileLink(body string) bool {
+	return stickerImgRegex.MatchString(body) || amsAnchorRegex.MatchString(amsFileRegex.ReplaceAllString(body, ""))
+}
+
 // ExtractAMSAttachments is regex-based because the Teams chat service
 // serialises these tags inconsistently and an HTML parser fights us on the
 // edge cases.
@@ -101,7 +137,7 @@ func ExtractAMSAttachments(body string) []AMSAttachment {
 		if alt == "" {
 			alt = "image"
 		}
-		out = append(out, AMSAttachment{URL: src, AltText: alt, IsImage: true})
+		out = append(out, AMSAttachment{URL: src, OriginalURL: originalImageURL(src), AltText: alt, IsImage: true})
 	}
 	for _, m := range stickerImgRegex.FindAllString(body, -1) {
 		src := firstSubmatch(attrSrcRegex, m)
@@ -194,6 +230,21 @@ func ReplaceInlineEmojis(body string) string {
 	}
 	return inlineEmojiRegex.ReplaceAllStringFunc(body, func(match string) string {
 		return firstSubmatch(attrAltRegex, match)
+	})
+}
+
+// ReplaceCustomEmojis rewrites each organisation's own emoji, an <img itemtype=".../CustomEmoji"
+// itemid="<name>;<objectid>">, to what replace returns for its name, object id and src, all unescaped.
+func ReplaceCustomEmojis(body string, replace func(name, objectID, src string) string) string {
+	return customEmojiRegex.ReplaceAllStringFunc(body, func(match string) string {
+		name, objectID, _ := strings.Cut(htmlpkg.UnescapeString(firstSubmatch(attrItemIDRegex, match)), ";")
+		if name == "" {
+			name = htmlpkg.UnescapeString(firstSubmatch(attrAltRegex, match))
+		}
+		if name == "" {
+			name = "emoji"
+		}
+		return replace(name, objectID, htmlpkg.UnescapeString(firstSubmatch(attrSrcRegex, match)))
 	})
 }
 
@@ -290,13 +341,39 @@ func stripHTML(in string) string {
 		case html.TextToken:
 			b.WriteString(string(tok.Text()))
 		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
-			name, _ := tok.TagName()
+			name, hasAttr := tok.TagName()
 			switch string(name) {
 			case "br", "p", "div", "li", "tr":
 				b.WriteByte('\n')
+			case "img":
+				if tt != html.EndTagToken && hasAttr {
+					b.WriteString(htmlpkg.EscapeString(emoticonAlt(tok)))
+				}
 			}
 		}
 	}
+}
+
+// emoticonAlt is the alt text of a Matrix custom emoticon <img data-mx-emoticon>, "" for any other image.
+func emoticonAlt(tok *html.Tokenizer) string {
+	var alt string
+	emoticon := false
+	for {
+		key, val, more := tok.TagAttr()
+		switch string(key) {
+		case "data-mx-emoticon":
+			emoticon = true
+		case "alt":
+			alt = string(val)
+		}
+		if !more {
+			break
+		}
+	}
+	if !emoticon {
+		return ""
+	}
+	return alt
 }
 
 func collapseWhitespace(in string) string {
@@ -383,9 +460,9 @@ var (
 	hexColorPattern      = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 )
 
-// TeamsFormattingToMatrix moves what Teams formats with classes and styles to
-// where Matrix clients look: a code block's language onto its <code>, and
-// highlight and text colours onto data-mx attributes. Font sizes have none.
+// TeamsFormattingToMatrix moves a code block's language onto its <code> and
+// highlight and text colours onto data-mx attributes (font sizes have none),
+// and keeps links and pictures to what the spec allows (keepSpecMarkup).
 func TeamsFormattingToMatrix(in string) string {
 	out := teamsCodeOpenPattern.ReplaceAllStringFunc(in, func(open string) string {
 		class := firstSubmatch(classAttrPattern, teamsCodeOpenPattern.FindStringSubmatch(open)[1])
@@ -396,7 +473,7 @@ func TeamsFormattingToMatrix(in string) string {
 		}
 		return "<pre><code>"
 	})
-	return styledSpanPattern.ReplaceAllStringFunc(out, func(span string) string {
+	out = styledSpanPattern.ReplaceAllStringFunc(out, func(span string) string {
 		sub := styledSpanPattern.FindStringSubmatch(span)
 		attrs := sub[1] + sub[3]
 		for _, decl := range strings.Split(sub[2], ";") {
@@ -413,6 +490,110 @@ func TeamsFormattingToMatrix(in string) string {
 		}
 		return "<span" + attrs + ">"
 	})
+	return keepSpecMarkup(out)
+}
+
+// specLinkSchemes are the a[href] schemes the client-server spec v1.20 allows
+// (instant_messaging.md, the HTML section); a relative address has none.
+var specLinkSchemes = []string{"https", "http", "ftp", "mailto", "magnet"}
+
+// specLink reports whether href may be a link in a Matrix formatted body: absolute, with a scheme the spec allows.
+func specLink(href string) bool {
+	u, err := url.Parse(href)
+	return err == nil && slices.Contains(specLinkSchemes, u.Scheme)
+}
+
+// hrefAttrPattern and srcAttrPattern find where such an attribute may start in a raw tag. A match inside a quoted
+// value can only count one too many, which drops attributes or a picture, never lets a second one through.
+var (
+	hrefAttrPattern = regexp.MustCompile(`(?i)[\s"'/]href\s*=`)
+	srcAttrPattern  = regexp.MustCompile(`(?i)[\s"'/]src\s*=`)
+)
+
+// keepSpecMarkup passes every byte as it came except links and pictures the spec does not allow: such an <a> goes
+// bare, keeping its text, and an <img> off mxc becomes a link to its source or its alt text. Raw-text elements are
+// read as markup, so nothing hides in one.
+func keepSpecMarkup(in string) string {
+	tok := html.NewTokenizer(strings.NewReader(in))
+	var out strings.Builder
+	out.Grow(len(in))
+	inLink := 0
+	for {
+		tt := tok.Next()
+		switch tt {
+		case html.ErrorToken:
+			// The tokenizer stops only at the end; an unclosed tag there is dropped, as an HTML parser drops it.
+			return out.String()
+		case html.StartTagToken, html.SelfClosingTagToken:
+			raw := string(tok.Raw()) // TagName and TagAttr rewrite the buffer Raw points into.
+			tok.NextIsNotRawText()
+			switch name, hasAttr := tok.TagName(); string(name) {
+			case "a":
+				inLink++
+				if hasAttr {
+					raw = specLinkTag(raw, tok)
+				}
+			case "img":
+				raw = specPictureTag(raw, tok, hasAttr, inLink > 0)
+			}
+			out.WriteString(raw)
+		case html.EndTagToken:
+			out.Write(tok.Raw())
+			if name, _ := tok.TagName(); string(name) == "a" && inLink > 0 {
+				inLink--
+			}
+		default:
+			out.Write(tok.Raw())
+		}
+	}
+}
+
+// specLinkTag is the tokenizer's current <a> tag as it may reach Matrix: a bare <a> unless its href is one the spec
+// allows. The tokenizer reads only the first of two hrefs, as HTML parsers do; a tag with more keeps only that one.
+func specLinkTag(raw string, tok *html.Tokenizer) string {
+	for more := true; more; {
+		var key, val []byte
+		key, val, more = tok.TagAttr()
+		if string(key) != "href" {
+			continue
+		}
+		href := string(val)
+		if !specLink(href) {
+			return "<a>"
+		}
+		if len(hrefAttrPattern.FindAllStringIndex(raw, 2)) > 1 {
+			return `<a href="` + htmlpkg.EscapeString(href) + `">`
+		}
+		return raw
+	}
+	return raw
+}
+
+// specPictureTag is the tokenizer's current <img> as it may reach Matrix, which shows pictures only from mxc (spec
+// v1.20): kept on one mxc source; else a link to a source specLink allows, its alt text (or "image") as the text,
+// and the alt text alone for any other source. Inside a link it is only text, as links do not nest.
+func specPictureTag(raw string, tok *html.Tokenizer, hasAttr, inLink bool) string {
+	var src, alt string
+	for more := hasAttr; more; {
+		var key, val []byte
+		key, val, more = tok.TagAttr()
+		switch string(key) {
+		case "src":
+			src = string(val)
+		case "alt":
+			alt = string(val)
+		}
+	}
+	if u, err := url.Parse(src); err == nil && u.Scheme == "mxc" && len(srcAttrPattern.FindAllStringIndex(raw, 2)) == 1 {
+		return raw
+	}
+	switch {
+	case inLink:
+		return htmlpkg.EscapeString(cmp.Or(alt, "image"))
+	case !specLink(src):
+		return htmlpkg.EscapeString(alt)
+	}
+	return `<a href="` + htmlpkg.EscapeString(src) + `">` + htmlpkg.EscapeString(cmp.Or(alt, "image")) + `</a>`
 }
 
 var (

@@ -17,6 +17,8 @@ package msteams
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,8 +26,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/rs/zerolog"
 )
 
 // OAuth client IDs owned by Microsoft for the Teams web client. These are the
@@ -208,7 +215,7 @@ func (c *Client) refreshScope(ctx context.Context, scope, tenantOverride string,
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("token endpoint: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, tokenResponseLimit))
@@ -231,7 +238,7 @@ func (c *Client) refreshScope(ctx context.Context, scope, tenantOverride string,
 			c.tokenLock.Unlock()
 			return nil, ErrTokenInvalid
 		}
-		return nil, fmt.Errorf("token endpoint: %s: %s", out.Error, out.ErrorDesc)
+		return nil, fmt.Errorf("token endpoint: %w", signInRefused(out.Error, out.ErrorDesc))
 	}
 	return &out, nil
 }
@@ -462,7 +469,7 @@ func (c *Client) requestSkypeToken(ctx context.Context, bearer string) error {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("authz: %w", withoutURL(&c.log, err))
 	}
 	defer resp.Body.Close()
 
@@ -471,7 +478,7 @@ func (c *Client) requestSkypeToken(ctx context.Context, bearer string) error {
 	}
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("authz: %d %s", resp.StatusCode, string(body))
+		return c.statusRefusal("authz", resp.StatusCode, body)
 	}
 	var out authzResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -632,13 +639,13 @@ func StartDeviceCode(ctx context.Context, httpClient *http.Client, tenant string
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("devicecode: %w", withoutURL(zerolog.Ctx(ctx), err))
 	}
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("devicecode: %d %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("devicecode: status %d", resp.StatusCode)
 	}
 	var out DeviceCodeResponse
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -695,7 +702,7 @@ func PollDeviceCode(ctx context.Context, httpClient *http.Client, tenant string,
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("device code token: %w", withoutURL(zerolog.Ctx(ctx), err))
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, tokenResponseLimit))
 		resp.Body.Close()
@@ -725,7 +732,7 @@ func PollDeviceCode(ctx context.Context, httpClient *http.Client, tenant string,
 		case "authorization_declined", "access_denied":
 			return nil, ErrDeviceCodeDeclined
 		default:
-			return nil, fmt.Errorf("token endpoint: %s: %s", tok.Error, tok.ErrorDesc)
+			return nil, fmt.Errorf("token endpoint: %w", signInRefused(tok.Error, tok.ErrorDesc))
 		}
 	}
 }
@@ -819,4 +826,214 @@ func (c *Client) ensureFreshTokens(ctx context.Context, needBearer, needSkype bo
 		}
 	}
 	return nil
+}
+
+// RandomURLToken returns 48 random bytes as unpadded base64url: a PKCE verifier (RFC 7636) or a state value.
+func RandomURLToken() (string, error) {
+	buf := make([]byte, 48)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+const (
+	authCodeRedirectHost = "login.microsoftonline.com"
+	authCodeRedirectPath = "/common/oauth2/nativeclient"
+	// authCodeRedirectURI is Microsoft's native-client page; its address carries the code the user pastes back.
+	authCodeRedirectURI = "https://" + authCodeRedirectHost + authCodeRedirectPath
+	// AuthCodeRedirectStart is how the redirect address to paste begins.
+	AuthCodeRedirectStart = authCodeRedirectURI + "?"
+	maxRedirectPaste      = 8 << 10
+	maxTokenLifetime      = 24 * 60 * 60
+)
+
+// SignInRefusedError is Microsoft's refusal of a browser sign-in by its error name and AADSTS code alone.
+type SignInRefusedError struct{ Name, Code string }
+
+var (
+	oauthErrorName = regexp.MustCompile(`^[a-z_]{1,64}$`)
+	aadstsCode     = regexp.MustCompile(`AADSTS[0-9]{1,9}`)
+)
+
+// signInRefused keeps no word of the description, which can name the account (AADSTS50020).
+func signInRefused(name, description string) *SignInRefusedError {
+	if !oauthErrorName.MatchString(name) {
+		name = "other"
+	}
+	return &SignInRefusedError{Name: name, Code: aadstsCode.FindString(description)}
+}
+
+func (e *SignInRefusedError) Error() string {
+	if e.Code == "" {
+		return "sign-in refused by Microsoft: " + e.Name
+	}
+	return "sign-in refused by Microsoft: " + e.Name + " (" + e.Code + ")"
+}
+
+// PasteRefusedError is a refused redirect paste by its fixed reason; it never holds any of the paste.
+type PasteRefusedError struct{ Reason, text string }
+
+func (e *PasteRefusedError) Error() string { return e.text }
+
+var (
+	errPasteSize     = &PasteRefusedError{Reason: "size", text: fmt.Sprintf("the paste is empty or over %d bytes", maxRedirectPaste)}
+	errPastePage     = &PasteRefusedError{Reason: "page", text: "the pasted text is not the address of Microsoft's sign-in redirect page"}
+	errPasteScheme   = &PasteRefusedError{Reason: "scheme", text: "the pasted address does not start with https://"}
+	errPasteFragment = &PasteRefusedError{Reason: "fragment", text: "the pasted URL holds its values after # instead of ?"}
+	errPasteState    = &PasteRefusedError{Reason: "state", text: "the pasted URL belongs to another sign-in attempt"}
+	errPasteCode     = &PasteRefusedError{Reason: "code", text: "the pasted URL holds no code"}
+)
+
+// CodeFromRedirect returns the code of the native-client redirect in a paste, made for state, refusing any other page.
+func CodeFromRedirect(pasted, state string) (string, error) {
+	pasted = strings.TrimSpace(pasted)
+	if pasted == "" || len(pasted) > maxRedirectPaste {
+		return "", errPasteSize
+	}
+	found, err := redirectInPaste(pasted)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(found)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host != authCodeRedirectHost || u.Path != authCodeRedirectPath {
+		return "", errPastePage
+	}
+	q := u.Query()
+	if name := q.Get("error"); name != "" {
+		return "", signInRefused(name, q.Get("error_description"))
+	}
+	if state == "" || q.Get("state") != state {
+		if u.RawQuery == "" && u.Fragment != "" {
+			return "", errPasteFragment
+		}
+		return "", errPasteState
+	}
+	code := q.Get("code")
+	if code == "" {
+		return "", errPasteCode
+	}
+	return code, nil
+}
+
+// redirectInPaste takes the first redirect address of a paste where an address may start (the paste's start, after
+// a space or an opening <, (, [ or quote), up to its end; one inside another address, as after "=", is refused.
+func redirectInPaste(pasted string) (string, error) {
+	page := authCodeRedirectHost + authCodeRedirectPath
+	if strings.HasPrefix(pasted, authCodeRedirectHost+"/") {
+		pasted = "https://" + pasted
+	}
+	i := strings.Index(pasted, AuthCodeRedirectStart)
+	switch {
+	case i < 0 && strings.Contains(pasted, page+"#"):
+		return "", errPasteFragment
+	case i < 0 && strings.Contains(pasted, "http://"+page+"?"):
+		return "", errPasteScheme
+	case i < 0:
+		return "", errPastePage
+	}
+	if before, _ := utf8.DecodeLastRuneInString(pasted[:i]); i > 0 && !unicode.IsSpace(before) && !strings.ContainsRune(`<(["'`, before) {
+		return "", errPastePage
+	}
+	found := pasted[i:]
+	if end := strings.IndexFunc(found, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(`>)]"'`, r) }); end >= 0 {
+		found = found[:end]
+	}
+	// A sentence's comma or semicolon after the address is no part of it, nor is a full stop after our own state,
+	// whose alphabet (RandomURLToken's) has no dot. A code may hold dots, so a full stop after one stays.
+	if cut, ok := strings.CutSuffix(found, ","); ok {
+		found = cut
+	} else if cut, ok := strings.CutSuffix(found, ";"); ok {
+		found = cut
+	} else if cut, ok := strings.CutSuffix(found, "."); ok && strings.HasPrefix(cut[strings.LastIndexAny(cut, "?&")+1:], "state=") {
+		found = cut
+	}
+	return found, nil
+}
+
+// AuthCodeURL builds the browser sign-in URL of the authorization-code flow with an S256 PKCE challenge.
+func AuthCodeURL(tenant string, personal bool, verifier, state string) string {
+	switch {
+	case personal:
+		tenant = "consumers"
+	case tenant == "":
+		tenant = "organizations"
+	}
+	scope := workOAuthScope
+	if personal {
+		scope = personalOAuthScope
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	q := url.Values{}
+	q.Set("client_id", oauthClientID(personal))
+	q.Set("response_type", "code")
+	q.Set("redirect_uri", authCodeRedirectURI)
+	q.Set("scope", scope)
+	q.Set("code_challenge", base64.RawURLEncoding.EncodeToString(sum[:]))
+	q.Set("code_challenge_method", "S256")
+	q.Set("state", state)
+	return fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize?%s", tenant, q.Encode())
+}
+
+// ExchangeAuthCode redeems a pasted authorization code with its PKCE verifier for OAuth tokens.
+func ExchangeAuthCode(ctx context.Context, httpClient *http.Client, tenant string, personal bool, code, verifier string) (*DeviceCodeToken, error) {
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	switch {
+	case personal:
+		tenant = "consumers"
+	case tenant == "":
+		tenant = "organizations"
+	}
+	scope := workOAuthScope
+	if personal {
+		scope = personalOAuthScope
+	}
+	form := url.Values{}
+	form.Set("client_id", oauthClientID(personal))
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", authCodeRedirectURI)
+	form.Set("scope", scope)
+	form.Set("code_verifier", verifier)
+	endpoint := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant)
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("code exchange: %w", withoutURL(zerolog.Ctx(ctx), err))
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, tokenResponseLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read token response: %w", err)
+	}
+	if len(body) > tokenResponseLimit {
+		return nil, fmt.Errorf("token response is over %d bytes", tokenResponseLimit)
+	}
+	var out oauthTokenResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode token response (%d): %w", resp.StatusCode, err)
+	}
+	switch {
+	case out.Error != "":
+		return nil, signInRefused(out.Error, out.ErrorDesc)
+	case out.AccessToken == "" || out.RefreshToken == "" || out.IDToken == "":
+		return nil, errors.New("token response lacks an access, refresh or id token")
+	case !strings.EqualFold(out.TokenType, "Bearer"):
+		return nil, fmt.Errorf("token response has token type %q, not Bearer", out.TokenType)
+	case out.ExpiresIn <= 0 || out.ExpiresIn > maxTokenLifetime:
+		return nil, fmt.Errorf("token response lifetime %d s is outside 1 to %d s", out.ExpiresIn, maxTokenLifetime)
+	}
+	return &DeviceCodeToken{
+		AccessToken:  out.AccessToken,
+		RefreshToken: out.RefreshToken,
+		IDToken:      out.IDToken,
+		ExpiresAt:    time.Now().Add(time.Duration(out.ExpiresIn) * time.Second),
+	}, nil
 }

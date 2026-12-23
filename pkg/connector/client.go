@@ -60,9 +60,21 @@ type TeamsClient struct {
 
 	liveCallsLock sync.Mutex
 	liveCalls     map[id.RoomID]*liveCall
+	// The Teams user each room's live state named as its call's starter, kept
+	// for the call's end notice; guarded by liveCallsLock.
+	callStarters map[id.RoomID]string
 	// The IDs of calls Teams is transcribing, whose transcripts go to their
 	// rooms once they end.
 	transcribed sync.Map
+
+	// Guards this login's meeting notices record; noticesSet wakes the calendar
+	// loop when the meeting-notices command changes it.
+	noticesLock sync.Mutex
+	noticesSet  chan struct{}
+	lastRead    *calendarRead
+
+	// presenceRenewal stands in for Client.PresenceRenewalLoop in this package's tests; nil runs the loop.
+	presenceRenewal func(context.Context)
 }
 
 var (
@@ -72,6 +84,24 @@ var (
 )
 
 func (tc *TeamsConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
+	cfg := clientConfig(login)
+	client, err := msteams.NewClient(cfg)
+	if err != nil {
+		return fmt.Errorf("new teams client: %w", err)
+	}
+	login.Client = &TeamsClient{
+		Main:       tc,
+		UserLogin:  login,
+		Client:     client,
+		UserMRI:    cfg.UserMRI,
+		reactions:  make(chan msteams.Event, reactionQueueSize),
+		noticesSet: make(chan struct{}, 1),
+	}
+	return nil
+}
+
+// clientConfig is the Teams client config a stored login reconnects with.
+func clientConfig(login *bridgev2.UserLogin) msteams.ClientConfig {
 	meta := login.Metadata.(*UserLoginMetadata)
 	cfg := msteams.ClientConfig{
 		Personal:          accountKind(login.ID) == "personal",
@@ -86,18 +116,7 @@ func (tc *TeamsConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Use
 	if meta.ChatSvcBase != "" {
 		cfg.Endpoints.ChatSvcBase = meta.ChatSvcBase
 	}
-	client, err := msteams.NewClient(cfg)
-	if err != nil {
-		return fmt.Errorf("new teams client: %w", err)
-	}
-	login.Client = &TeamsClient{
-		Main:      tc,
-		UserLogin: login,
-		Client:    client,
-		UserMRI:   meta.UserMRI,
-		reactions: make(chan msteams.Event, reactionQueueSize),
-	}
-	return nil
+	return cfg
 }
 
 func (t *TeamsClient) Connect(_ context.Context) {
@@ -166,14 +185,13 @@ func (t *TeamsClient) stopLoops() {
 func (t *TeamsClient) start(ctx context.Context) {
 	t.persistTokens(ctx)
 	go t.eventLoop(ctx)
+	go resyncLoop(ctx, t.Client.ResyncNeeded(), time.Now, time.After, t.resyncChats)
 	go t.reactionLoop(ctx, t.queueReactionSync)
 	t.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 	// Watched only once connected, so no connected state follows a refusal.
 	go t.reportRefusal(ctx, t.Client.CredentialsRefused(), t.UserLogin.BridgeState.Send)
 	go t.syncChats(ctx)
-	if t.Main.Config.Calls.UpcomingMeetings {
-		go t.upcomingMeetingsLoop(ctx)
-	}
+	go t.upcomingMeetingsLoop(ctx)
 }
 
 func (t *TeamsClient) reportRefusal(ctx context.Context, refused <-chan error, report func(status.BridgeState)) {
@@ -328,23 +346,46 @@ func (t *TeamsClient) FillBridgeState(state status.BridgeState) status.BridgeSta
 	return state
 }
 
-// message_loss arrives in bursts around a reconnect; one catch-up covers them.
-const resyncDelay = 10 * time.Second
+const (
+	// message_loss arrives in bursts around a reconnect; one catch-up covers them.
+	resyncDelay = 10 * time.Second
+	// A flapping socket asks again after each reconnect; each resync reads the chat list.
+	minResyncGap = 5 * time.Minute
+)
+
+// resyncLoop runs one chat resync for a burst of signals, resyncDelay after its first, and at most one per
+// minResyncGap: a signal inside the gap waits for its end. A signal while it waits is covered by that resync.
+func resyncLoop(ctx context.Context, signals <-chan struct{}, now func() time.Time,
+	after func(time.Duration) <-chan time.Time, resync func(context.Context)) {
+	var last time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-signals:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-after(max(resyncDelay, last.Add(minResyncGap).Sub(now()))):
+		}
+		select {
+		case <-signals:
+		default:
+		}
+		last = now()
+		resync(ctx)
+	}
+}
 
 func (t *TeamsClient) eventLoop(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	log.Debug().Msg("Teams event loop started")
-	var resync <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			log.Debug().Msg("Teams event loop stopped")
 			return
-		case <-resync:
-			resync = nil
-			go t.resyncChats(ctx)
-		case <-t.Client.ResyncNeeded():
-			resync = time.After(resyncDelay)
 		case ev, ok := <-t.Client.Events():
 			if !ok {
 				log.Debug().Msg("Teams event channel closed")

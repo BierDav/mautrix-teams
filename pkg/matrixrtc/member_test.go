@@ -16,16 +16,26 @@
 package matrixrtc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
 )
 
 type fakeHomeserver struct {
@@ -106,6 +116,47 @@ func TestJoinAndLeave(t *testing.T) {
 	}
 }
 
+func TestCallContentsOnTheWire(t *testing.T) {
+	f := &fakeHomeserver{delaySupport: true}
+	cli := newTestClient(t, f)
+	m, err := Join(context.Background(), cli, "!room:hs", "@ghost:hs", "TEAMSCALL", Transport{Type: "livekit", ServiceURL: "https://hs/livekit/jwt/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Leave(context.Background()) })
+	sent := time.UnixMilli(1790000000000)
+	for _, c := range []struct {
+		evt     event.Type
+		content map[string]any
+	}{
+		{NotificationEvent, NotificationContent("$member", sent)},
+		{NotificationEvent, RingContent("$member", sent, "@alice:hs")},
+		{DeclineEvent, DeclineContent("$ring")},
+	} {
+		if _, err := cli.SendMessageEvent(context.Background(), "!room:hs", c.evt, c.content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	bodies := slices.Clone(f.bodies)
+	f.mu.Unlock()
+	if created, ok := bodies[1]["created_ts"].(float64); !ok || created <= 0 {
+		t.Errorf("membership created_ts = %v", bodies[1]["created_ts"])
+	}
+	delete(bodies[1], "created_ts")
+	for i, want := range []string{
+		`{}`,
+		`{"application":"m.call","call_id":"","device_id":"TEAMSCALL","expires":14400000,"foci_preferred":[{"livekit_service_url":"https://hs/livekit/jwt/","type":"livekit"}],"focus_active":{"focus_selection":"multi_sfu","type":"livekit"},"m.call.intent":"audio","membershipID":"@ghost:hs:TEAMSCALL","scope":"m.room"}`,
+		`{"lifetime":30000,"m.call.intent":"audio","m.relates_to":{"event_id":"$member","rel_type":"m.reference"},"notification_type":"notification","sender_ts":1790000000000}`,
+		`{"lifetime":60000,"m.call.intent":"audio","m.mentions":{"user_ids":["@alice:hs"]},"m.relates_to":{"event_id":"$member","rel_type":"m.reference"},"notification_type":"ring","sender_ts":1790000000000}`,
+		`{"m.relates_to":{"event_id":"$ring","rel_type":"m.reference"}}`,
+	} {
+		if got, _ := json.Marshal(bodies[i]); string(got) != want {
+			t.Errorf("body %d on the wire:\n%s\nwant\n%s", i, got, want)
+		}
+	}
+}
+
 func TestJoinWithoutDelayedEvents(t *testing.T) {
 	f := &fakeHomeserver{}
 	cli := newTestClient(t, f)
@@ -123,9 +174,87 @@ func TestJoinWithoutDelayedEvents(t *testing.T) {
 	}
 }
 
+// joinRefusedDelay joins through a homeserver that refuses delayed events, logging at level, and returns the log.
+func joinRefusedDelay(t *testing.T, level zerolog.Level) string {
+	t.Helper()
+	var out bytes.Buffer
+	ctx := zerolog.New(&out).Level(level).WithContext(context.Background())
+	m, err := Join(ctx, newTestClient(t, &fakeHomeserver{}), "!room:hs", "@ghost:hs", "TEAMSCALL", Transport{Type: "livekit", ServiceURL: "https://hs/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = m.Leave(context.Background())
+	return out.String()
+}
+
+func TestMemberWarningNamesTheMemberAtDebugOnly(t *testing.T) {
+	for _, tc := range []struct {
+		level  zerolog.Level
+		wantID bool
+	}{{zerolog.InfoLevel, false}, {zerolog.DebugLevel, true}} {
+		logged := joinRefusedDelay(t, tc.level)
+		if !strings.Contains(logged, `"level":"warn"`) || !strings.Contains(logged, "Homeserver refused a delayed leave") {
+			t.Errorf("%s: no warning for the refused delayed leave: %s", tc.level, logged)
+		}
+		if strings.Contains(logged, `"member":"@ghost:hs"`) != tc.wantID {
+			t.Errorf("%s: the member field in the log is %v, want %v: %s", tc.level, !tc.wantID, tc.wantID, logged)
+		}
+		if !tc.wantID && strings.Contains(logged, "@ghost:hs") {
+			t.Errorf("%s: the member's id is in the log: %s", tc.level, logged)
+		}
+	}
+}
+
+func TestMemberWarningKeepsTheHomeserversTextAtDebug(t *testing.T) {
+	for _, tc := range []struct {
+		level    zerolog.Level
+		wantText bool
+	}{{zerolog.InfoLevel, false}, {zerolog.DebugLevel, true}} {
+		logged := joinRefusedDelay(t, tc.level)
+		if !strings.Contains(logged, `{"level":"warn","room_id":"!room:hs","error":"M_UNRECOGNIZED (HTTP 400)","message"`) {
+			t.Errorf("%s: no warning naming the errcode and status alone: %s", tc.level, logged)
+		}
+		if strings.Contains(logged, "(HTTP 400): no") != tc.wantText {
+			t.Errorf("%s: the homeserver's text in the log is %v, want %v: %s", tc.level, !tc.wantText, tc.wantText, logged)
+		}
+	}
+}
+
+func TestLogErrorNamesOnlyTheClass(t *testing.T) {
+	request := func(cause error) error {
+		return mautrix.HTTPError{Message: "request error", WrappedError: &url.Error{
+			Op: "Put", URL: "https://hs.private.example/_matrix/client/v3/rooms/!r:hs/state/m.call/_@alice:hs_D", Err: cause,
+		}}
+	}
+	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 8448},
+		Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{mautrix.HTTPError{Response: &http.Response{StatusCode: 403}, RespError: &mautrix.RespError{ErrCode: "M_FORBIDDEN", Err: "alice may not"}}, "M_FORBIDDEN (HTTP 403)"},
+		{mautrix.HTTPError{Response: &http.Response{StatusCode: 502}, ResponseBody: "<p>alice</p>"}, "HTTP 502"},
+		{mautrix.HTTPError{Response: &http.Response{StatusCode: 200}, Message: "failed to unmarshal response body", ResponseBody: "alice"}, "failed to unmarshal response body (HTTP 200)"},
+		{request(refused), "Put: dial tcp: connection refused"},
+		{request(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Name: "hs.private.example", Err: "no such host", IsNotFound: true}}), "Put: lookup: no such host"},
+		{request(&net.DNSError{Name: "hs.private.example", IsTimeout: true}), "Put: lookup: timeout"},
+		{request(&net.DNSError{Name: "hs.private.example", IsTemporary: true}), "Put: lookup: temporary failure"},
+		{request(&net.DNSError{Name: "hs.private.example"}), "Put: lookup: failed"},
+		{request(context.DeadlineExceeded), "Put: context deadline exceeded"},
+		{errors.New("plain"), "plain"},
+	} {
+		if got := LogError(c.err).Error(); got != c.want {
+			t.Errorf("LogError(%T) = %q, want %q", c.err, got, c.want)
+		}
+	}
+	if !errors.Is(LogError(request(refused)), syscall.ECONNREFUSED) {
+		t.Error("the class of a refused dial no longer unwraps to its cause")
+	}
+}
+
 func TestLiveKitToken(t *testing.T) {
 	var got map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/livekit/jwt/sfu/get" {
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}

@@ -17,6 +17,8 @@ package matrixrtc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -24,6 +26,8 @@ import (
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-teams/pkg/internal/errclass"
 )
 
 // Element Call's defaults: the homeserver sends the leave 10 s after the last
@@ -67,14 +71,14 @@ func Join(ctx context.Context, cli Client, roomID id.RoomID, userID id.UserID, d
 		deviceID:  deviceID,
 		transport: transport,
 		created:   time.Now(),
-		log:       zerolog.Ctx(ctx).With().Stringer("room_id", roomID).Stringer("member", userID).Logger(),
+		log:       zerolog.Ctx(ctx).With().Stringer("room_id", roomID).Logger(),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
 	stateKey := StateKey(userID, deviceID)
 	delayed, err := cli.SendStateEvent(ctx, roomID, MemberEvent, stateKey, map[string]any{}, mautrix.ReqSendEvent{UnstableDelay: leaveDelay})
 	if err != nil {
-		m.log.Warn().Err(err).Msg("Homeserver refused a delayed leave; a crash would leave the membership until it expires")
+		m.warn(err, "Homeserver refused a delayed leave; a crash would leave the membership until it expires")
 	} else {
 		m.delayID = delayed.UnstableDelayID
 	}
@@ -104,13 +108,13 @@ func (m *Member) keepAlive() {
 				continue
 			}
 			if _, err := m.cli.UpdateDelayedEvent(context.Background(), &mautrix.ReqUpdateDelayedEvent{DelayID: m.delayID, Action: event.DelayActionRestart}); err != nil {
-				m.log.Warn().Err(err).Msg("Failed to restart the delayed leave")
+				m.warn(err, "Failed to restart the delayed leave")
 			}
 		case <-refresh.C:
 			renewals++
 			content := memberContent(m.userID, m.deviceID, m.transport, m.created, membershipLifetime*time.Duration(renewals))
 			if _, err := m.cli.SendStateEvent(context.Background(), m.roomID, MemberEvent, StateKey(m.userID, m.deviceID), content); err != nil {
-				m.log.Warn().Err(err).Msg("Failed to renew the call membership")
+				m.warn(err, "Failed to renew the call membership")
 			}
 		}
 	}
@@ -138,6 +142,29 @@ func (m *Member) cancelDelayedLeave(ctx context.Context) {
 		return
 	}
 	if _, err := m.cli.UpdateDelayedEvent(ctx, &mautrix.ReqUpdateDelayedEvent{DelayID: m.delayID, Action: event.DelayActionCancel}); err != nil {
-		m.log.Warn().Err(err).Msg("Failed to cancel the delayed leave")
+		m.warn(err, "Failed to cancel the delayed leave")
 	}
+}
+
+// warn logs a failure by its class alone; a debug line with the same message names the member and the whole error.
+func (m *Member) warn(err error, msg string) {
+	m.log.Warn().Err(LogError(err)).Msg(msg)
+	m.log.Debug().Err(err).Stringer("member", m.userID).Msg(msg)
+}
+
+// LogError is err for logs above debug: a homeserver's answer by its errcode and HTTP status without its text, a
+// failed request without its URL, address or host name. The whole err belongs on a debug line beside it.
+func LogError(err error) error {
+	var httpErr mautrix.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Response == nil {
+		return errclass.WithoutURL(err)
+	}
+	text := fmt.Sprintf("HTTP %d", httpErr.Response.StatusCode)
+	switch {
+	case httpErr.RespError != nil:
+		text = fmt.Sprintf("%s (%s)", httpErr.RespError.ErrCode, text)
+	case httpErr.Message != "":
+		text = fmt.Sprintf("%s (%s)", httpErr.Message, text)
+	}
+	return errclass.New(text, err)
 }
