@@ -1,0 +1,24 @@
+# fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
+# upstream's latest release through one sync pull request.
+# The fork carries its container build, plus source patches that wait for
+# upstream to merge them.
+# The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
+# holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
+
+[upstream]
+url = "https://github.com/YourSandwich/mautrix-teams.git"
+track = "release"
+
+[fork]
+branch = "docker"
+
+[[patch]]
+id = "container-build"
+summary = "Multi-architecture container image published to ghcr.io/bierdav/mautrix-teams"
+paths = ["Dockerfile.custom", ".github/workflows/custom-release.yml", ".github/workflows/fork-kit.yml"]
+
+[[patch]]
+id = "matrix-files-to-teams"
+summary = "Share Matrix files with Teams chat members again, and send them to channels"
+paths = ["pkg/msteams/chatfiles.go", "pkg/msteams/chatfiles_test.go", "pkg/msteams/contacts.go", "pkg/msteams/types.go", "pkg/connector/handlematrix.go", "pkg/connector/handlematrix_test.go", "docs/openapi/teams-webclient.yaml", "ROADMAP.md"]
+upstream = "https://github.com/YourSandwich/mautrix-teams/pull/8"
