@@ -224,7 +224,10 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 
 // holdBridgedCall waits for the bridged call to end, and ends it in Matrix when
 // Teams ended it, or in Teams when nobody from Matrix is left in it.
-func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *bridgedCall, call *msteams.Call) {
+func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *bridgedCall, call interface {
+	Ended() <-chan struct{}
+	EndReason() error
+}) {
 	log, roomID := zerolog.Ctx(ctx), bc.roomID
 	select {
 	case <-bc.ctx.Done():
@@ -234,10 +237,14 @@ func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *b
 		t.forgetMember(ctx, bc)
 	case <-call.Ended():
 		log.Info().AnErr("reason", call.EndReason()).Msg("Teams ended the bridged call")
+		gone := !matrixUserIn(bc.publisher)
 		if live.direct != "" && live.incoming == nil {
 			t.declineDirectCall(ctx, roomID)
 		}
 		t.endBridgedCall(ctx, roomID, true)
+		if gone {
+			t.forgetMember(ctx, bc)
+		}
 	}
 }
 
@@ -255,6 +262,14 @@ func (t *TeamsClient) connectBridgedCall(live *liveCall, bc *bridgedCall) (*mste
 	published := make(chan error, 1)
 	go func() { published <- t.connectPublisher(bc, live.ghost) }()
 	waitPublisher := sync.OnceValue(func() error { return <-published })
+	// Teams comes second after all: the user shows up there only once they are
+	// in the LiveKit room themselves.
+	if err = waitPublisher(); err != nil {
+		return nil, err
+	}
+	if err = waitForMatrixUser(ctx, bc.publisher); err != nil {
+		return nil, err
+	}
 	// Offering video right away gives meetings video without a lobby, which
 	// would otherwise renegotiate it in.
 	// A person's call runs straight between the ends, a bot's through Teams's

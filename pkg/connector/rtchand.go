@@ -81,7 +81,7 @@ func (tc *TeamsConnector) handleCallRedaction(ctx context.Context, evt *event.Ev
 }
 
 // withBridgedCall runs fn under the call lock for the user's bridged call in
-// the room, if there is one.
+// the room, if there is one whose Teams side is up.
 func (tc *TeamsConnector) withBridgedCall(ctx context.Context, userID id.UserID, roomID id.RoomID, fn func(*bridgedCall)) {
 	user, err := tc.br.GetExistingUserByMXID(ctx, userID)
 	if err != nil || user == nil {
@@ -93,7 +93,7 @@ func (tc *TeamsConnector) withBridgedCall(ctx context.Context, userID id.UserID,
 			continue
 		}
 		t.liveCallsLock.Lock()
-		if live := t.liveCalls[roomID]; live != nil && live.bridged != nil {
+		if live := t.liveCalls[roomID]; live != nil && live.bridged != nil && live.bridged.ready.Load() {
 			fn(live.bridged)
 		}
 		t.liveCallsLock.Unlock()
