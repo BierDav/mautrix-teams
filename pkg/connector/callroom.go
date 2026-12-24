@@ -188,11 +188,13 @@ func (t *TeamsClient) sendCallEvent(ctx context.Context, intent *appservice.Inte
 }
 
 // sendCallNotice sends a notice of the bot to a call's room. Rooms made for
-// calls get it unencrypted even with encryption.require on; any other room
-// gets it the way the bridge sends everything.
+// calls get it unencrypted even with encryption.require on; any other room, or
+// one that got encrypted, gets it the way the bridge sends everything.
 func (t *TeamsClient) sendCallNotice(ctx context.Context, roomID id.RoomID, content *event.Content) (*mautrix.RespSendEvent, error) {
 	if bot, ok := t.Main.br.Bot.(*matrix.ASIntent); ok && t.Main.br.DB.KV.Get(ctx, madeForCallsKey(roomID)) != "" {
-		return t.sendCallEvent(ctx, bot.Matrix(), roomID, event.EventMessage, content)
+		if resp, err := t.sendCallEvent(ctx, bot.Matrix(), roomID, event.EventMessage, content); !errors.Is(err, errEncryptedRoom) {
+			return resp, err
+		}
 	}
 	return t.Main.br.Bot.SendMessage(ctx, roomID, event.EventMessage, content, nil)
 }
@@ -203,21 +205,24 @@ func (t *TeamsClient) linkCallRoom(ctx context.Context, chatRoom, callRoom id.Ro
 	if callRoom == chatRoom {
 		return
 	}
-	if !started.IsZero() {
-		kv, start := t.Main.br.DB.KV, strconv.FormatInt(started.Unix(), 10)
-		if kv.Get(ctx, callLinkKey(chatRoom)) == start {
-			return
-		}
+	kv, start := t.Main.br.DB.KV, strconv.FormatInt(started.Unix(), 10)
+	if !started.IsZero() && kv.Get(ctx, callLinkKey(chatRoom)) == start {
+		return
+	}
+	text := "Join this chat's Teams call in " + callRoom.URI().MatrixToURL() + ". That room is only for calls and isn't encrypted."
+	if t.tell(ctx, chatRoom, text) && !started.IsZero() {
 		kv.Set(ctx, callLinkKey(chatRoom), start)
 	}
-	t.sendChatNotice(ctx, chatRoom, "Join this chat's Teams call in "+callRoom.URI().MatrixToURL()+". That room is only for calls and isn't encrypted.")
 }
 
-func (t *TeamsClient) sendChatNotice(ctx context.Context, roomID id.RoomID, text string) {
+// tell sends a notice about a call and reports whether that worked.
+func (t *TeamsClient) tell(ctx context.Context, roomID id.RoomID, text string) bool {
 	content := &event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}}
-	if _, err := t.Main.br.Bot.SendMessage(ctx, roomID, event.EventMessage, content, nil); err != nil {
+	_, err := t.sendCallNotice(ctx, roomID, content)
+	if err != nil {
 		warnMatrix(zerolog.Ctx(ctx), err, "Failed to send a notice about a call")
 	}
+	return err == nil
 }
 
 // callPlace says where the calls of a bridged chat are joined.
@@ -266,7 +271,7 @@ func (t *TeamsClient) tellEncrypted(ctx context.Context, roomID id.RoomID) {
 			text += " Start or join it in " + callRoom.URI().MatrixToURL() + " instead, which isn't encrypted."
 		}
 	}
-	t.sendChatNotice(ctx, roomID, text)
+	t.tell(ctx, roomID, text)
 }
 
 // refuseTrack keeps an encrypted track of the Matrix user away from Teams and

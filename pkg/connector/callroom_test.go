@@ -391,6 +391,10 @@ func TestOnlyCallRoomsGetUnencryptedNotices(t *testing.T) {
 			t.Errorf("%s got %q as %s, want the notice", room, got, want.Type)
 		}
 	}
+	client.tellEncrypted(ctx, meeting)
+	if got := s.events(meeting, event.EventMessage); len(got) != 2 {
+		t.Errorf("the call room got %q, want it told unencrypted that an encrypted call isn't passed on", got)
+	}
 	bot := client.Main.br.Bot.(*matrix.ASIntent).Matrix()
 	if _, err := client.sendCallEvent(ctx, bot, callChat, matrixrtc.NotificationEvent, map[string]any{}); !errors.Is(err, errEncryptedRoom) {
 		t.Errorf("sending a call event to the encrypted chat: %v, want it refused", err)

@@ -155,7 +155,7 @@ func (t *TeamsClient) syncLiveMeeting(ctx context.Context, portal *bridgev2.Port
 	}
 	log := zerolog.Ctx(ctx).With().Str("portal_id", string(portal.ID)).Logger()
 	roomID := t.Main.callRoomOf(ctx, portal.MXID)
-	if live != nil && !t.showsCall(roomID) {
+	if live != nil && !t.showsCall(roomID) && !t.otherLoginShowsCall(roomID) {
 		var err error
 		if roomID, err = t.callRoom(ctx, portal.MXID); err != nil {
 			log.Err(err).Msg("Failed to prepare the room for a running Teams meeting")
