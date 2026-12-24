@@ -87,19 +87,26 @@ func (t *TeamsClient) forgetMember(ctx context.Context, bc *bridgedCall) {
 	}
 }
 
-// waitForMatrixUser returns once someone from Matrix is in the LiveKit room.
-// Their membership alone doesn't tell: a client that lost LiveKit but is still
-// open sends it again whenever it is emptied, and may never be back.
-func waitForMatrixUser(ctx context.Context, room *lksdk.Room) error {
+// waitForMatrixUser returns once the bridged client is in the LiveKit room, or
+// an error when it isn't within vanishedGrace or the Teams caller it answers
+// gives up. Its membership alone doesn't tell: a client that lost LiveKit but is
+// still open sends it again whenever it is emptied. So the bridge leaves the
+// membership of a client it gave up on alone, or it would wait again and again.
+func waitForMatrixUser(ctx context.Context, room *lksdk.Room, identity string, callerGaveUp <-chan struct{}) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	for !matrixUserIn(room) {
+	timeout := time.After(vanishedGrace)
+	for room.GetParticipantByIdentity(identity) == nil {
 		if lostLiveKit(room) {
 			return errors.New("lost LiveKit while waiting for the Matrix user")
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-callerGaveUp:
+			return errors.New("the Teams caller gave up before the Matrix user was in the call")
+		case <-timeout:
+			return errors.New("the Matrix user never got into the LiveKit room")
 		case <-ticker.C:
 		}
 	}

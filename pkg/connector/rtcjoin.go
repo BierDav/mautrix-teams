@@ -54,6 +54,9 @@ type bridgedCall struct {
 	publisher   *lksdk.Room
 	speakers    atomic.Pointer[callSpeakers]
 	video       bridgedVideo
+	// Set once the Matrix user is in the LiveKit room; until then, another of
+	// their devices takes the call over.
+	arrived atomic.Bool
 	// Set once the Teams side is up, which the Matrix user's tracks are
 	// subscribed for.
 	ready atomic.Bool
@@ -189,10 +192,11 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 	}
 	identity := string(userID) + ":" + device
 	t.liveCallsLock.Lock()
-	if bridged := live.bridged; bridged != nil || t.liveCalls[roomID] != live {
+	waiting := live.bridged
+	if waiting != nil && (waiting.matrixIdentity == identity || waiting.arrived.Load()) || t.liveCalls[roomID] != live {
 		// Element Call sends the membership again when it changes.
-		if bridged != nil && bridged.matrixIdentity == identity {
-			bridged.memberEvent = memberEvent
+		if waiting != nil && waiting.matrixIdentity == identity {
+			waiting.memberEvent = memberEvent
 		}
 		t.liveCallsLock.Unlock()
 		return
@@ -205,6 +209,9 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 	})
 	live.bridged = bc
 	t.liveCallsLock.Unlock()
+	if waiting != nil {
+		waiting.close()
+	}
 
 	call, err := t.connectBridgedCall(live, bc)
 	if err != nil {
@@ -243,6 +250,9 @@ func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *b
 		}
 		t.endBridgedCall(ctx, roomID, true)
 		if gone {
+			// A client that is only reconnecting joins, or calls, again then.
+			// Leaving the membership would be worse: people hang up on someone
+			// who closed Element, whose next call would then stay silent.
 			t.forgetMember(ctx, bc)
 		}
 	}
@@ -257,19 +267,23 @@ func (t *TeamsClient) connectBridgedCall(live *liveCall, bc *bridgedCall) (*mste
 		return nil, err
 	}
 	bc.transport = transport
-	// The ghost's LiveKit connection comes up while Teams connects, so that
-	// Teams's audio has somewhere to go from the start.
+	// The ghost's LiveKit connection comes up first, so that Teams's audio has
+	// somewhere to go from the start.
 	published := make(chan error, 1)
 	go func() { published <- t.connectPublisher(bc, live.ghost) }()
 	waitPublisher := sync.OnceValue(func() error { return <-published })
-	// Teams comes second after all: the user shows up there only once they are
-	// in the LiveKit room themselves.
+	// The user shows up in Teams only once they are in the LiveKit room too.
 	if err = waitPublisher(); err != nil {
 		return nil, err
 	}
-	if err = waitForMatrixUser(ctx, bc.publisher); err != nil {
+	var callerGaveUp <-chan struct{}
+	if live.incoming != nil {
+		callerGaveUp = live.incoming.Ended()
+	}
+	if err = waitForMatrixUser(ctx, bc.publisher, bc.matrixIdentity, callerGaveUp); err != nil {
 		return nil, err
 	}
+	bc.arrived.Store(true)
 	// Offering video right away gives meetings video without a lobby, which
 	// would otherwise renegotiate it in.
 	// A person's call runs straight between the ends, a bot's through Teams's
