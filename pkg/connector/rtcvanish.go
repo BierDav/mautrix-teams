@@ -17,11 +17,17 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-teams/pkg/matrixrtc"
 )
 
 // vanishedGrace is how long a call goes on without anyone from Matrix in it.
@@ -58,8 +64,7 @@ func vanished(ctx context.Context, room *lksdk.Room) <-chan struct{} {
 // matrixUserIn tells whether anyone but the bridge's own call members, which
 // all share one device ID, is in the LiveKit room.
 func matrixUserIn(room *lksdk.Room) bool {
-	// Once its connection is lost for good, the room still lists who was in it.
-	if room.DisconnectReason() != livekit.DisconnectReason_UNKNOWN_REASON {
+	if lostLiveKit(room) {
 		return false
 	}
 	for _, rp := range room.GetRemoteParticipants() {
@@ -68,4 +73,48 @@ func matrixUserIn(room *lksdk.Room) bool {
 		}
 	}
 	return false
+}
+
+// forgetMember empties the call membership a vanished client left behind.
+// Element Call sends the very same one when it joins again, and a homeserver
+// makes no event of state that is already set, so the bridge would miss the
+// user coming back until the membership expires.
+func (t *TeamsClient) forgetMember(ctx context.Context, bc *bridgedCall) {
+	device := strings.LastIndexByte(bc.matrixIdentity, ':')
+	key := matrixrtc.StateKey(id.UserID(bc.matrixIdentity[:device]), bc.matrixIdentity[device+1:])
+	if _, err := t.Main.br.Bot.SendState(ctx, bc.roomID, matrixrtc.MemberEvent, key, &event.Content{Raw: map[string]any{}}, time.Time{}); err != nil {
+		warnMatrix(zerolog.Ctx(ctx), err, "Failed to take a vanished user out of the call")
+	}
+}
+
+// waitForMatrixUser returns once the bridged client is in the LiveKit room, or
+// an error when it isn't within vanishedGrace or the Teams caller it answers
+// gives up. Its membership alone doesn't tell: a client that lost LiveKit but is
+// still open sends it again whenever it is emptied. So the bridge leaves the
+// membership of a client it gave up on alone, or it would wait again and again.
+func waitForMatrixUser(ctx context.Context, room *lksdk.Room, identity string, callerGaveUp <-chan struct{}) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(vanishedGrace)
+	for room.GetParticipantByIdentity(identity) == nil {
+		if lostLiveKit(room) {
+			return errors.New("lost LiveKit while waiting for the Matrix user")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-callerGaveUp:
+			return errors.New("the Teams caller gave up before the Matrix user was in the call")
+		case <-timeout:
+			return errors.New("the Matrix user never got into the LiveKit room")
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+// lostLiveKit tells whether the bridge's own connection to the room is lost
+// for good. The room still lists who was in it then.
+func lostLiveKit(room *lksdk.Room) bool {
+	return room.DisconnectReason() != livekit.DisconnectReason_UNKNOWN_REASON
 }
