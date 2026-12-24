@@ -230,7 +230,7 @@ func (t *TeamsClient) wrapChatInfo(ctx context.Context, chat *msteams.Chat) *bri
 			Membership:  event.MembershipJoin,
 		}
 	}
-	for _, mri := range t.callParticipants(chat.ID) {
+	for _, mri := range t.chatCallParticipants(ctx, chat.ID) {
 		uid := teamsid.MakeUserID(mri)
 		if _, ok := memberMap[uid]; !ok {
 			memberMap[uid] = bridgev2.ChatMember{EventSender: bridgev2.EventSender{Sender: uid}, Membership: event.MembershipJoin}

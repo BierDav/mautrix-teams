@@ -150,14 +150,25 @@ func (t *TeamsClient) refreshLiveMeeting(ctx context.Context, threadID string) {
 }
 
 func (t *TeamsClient) syncLiveMeeting(ctx context.Context, portal *bridgev2.Portal, live *msteams.LiveMeeting) {
-	// Checked before taking the lock, since the other login takes its own.
-	if portal.MXID == "" || (live != nil && t.otherLoginShowsCall(portal.MXID)) {
+	if portal.MXID == "" {
 		return
 	}
 	log := zerolog.Ctx(ctx).With().Str("portal_id", string(portal.ID)).Logger()
+	roomID := t.Main.callRoomOf(ctx, portal.MXID)
+	if live != nil && !t.showsCall(roomID) {
+		var err error
+		if roomID, err = t.callRoom(ctx, portal.MXID); err != nil {
+			log.Err(err).Msg("Failed to prepare the room for a running Teams meeting")
+			return
+		}
+	}
+	// Checked before taking the lock, since the other login takes its own.
+	if live != nil && t.otherLoginShowsCall(roomID) {
+		return
+	}
 	t.liveCallsLock.Lock()
 	defer t.liveCallsLock.Unlock()
-	current := t.liveCalls[portal.MXID]
+	current := t.liveCalls[roomID]
 	switch {
 	// A bridged call ends with Teams ending it; before a meeting started from
 	// Matrix shows as live, the chat says it isn't.
@@ -165,16 +176,17 @@ func (t *TeamsClient) syncLiveMeeting(ctx context.Context, portal *bridgev2.Port
 		if err := current.member.Leave(ctx); err != nil {
 			log.Warn().Err(err).Msg("Failed to end the call shown for a finished Teams meeting")
 		}
-		delete(t.liveCalls, portal.MXID)
+		delete(t.liveCalls, roomID)
 		log.Info().Msg("Teams meeting ended")
 	case live != nil && current == nil:
-		call, err := t.showLiveMeeting(ctx, portal, live)
+		call, err := t.showLiveMeeting(ctx, portal, roomID, live)
 		if err != nil {
 			log.Err(err).Msg("Failed to show a running Teams meeting as a call")
 			return
 		}
-		t.keepLiveMeeting(&log, portal.MXID, call)
-		t.moveCodeMeetings(ctx, live.MeetingCode, portal.MXID)
+		t.keepLiveMeeting(&log, roomID, call)
+		t.moveCodeMeetings(ctx, live.MeetingCode, roomID)
+		t.linkCallRoom(ctx, portal.MXID, roomID, live.Started)
 	}
 }
 
@@ -254,7 +266,7 @@ func (t *TeamsClient) moveCodeMeetings(ctx context.Context, code string, chatRoo
 			}
 			text := "This meeting is shown in the room of its chat instead: " + chatRoom.URI().MatrixToURL()
 			content := &event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}}
-			if _, err := t.Main.br.Bot.SendMessage(ctx, roomID, event.EventMessage, content, nil); err != nil {
+			if _, err := t.sendCallNotice(ctx, roomID, content); err != nil {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to point to the meeting chat")
 			}
 		}()
@@ -277,12 +289,12 @@ func (t *TeamsClient) liveMeetingRoom(code string) id.RoomID {
 // showLiveMeeting makes the ghost of whoever started the meeting a call member
 // and announces the call, which gives the room its Join button. The bot holds a
 // meeting the user started, whose own ghost would show them twice.
-func (t *TeamsClient) showLiveMeeting(ctx context.Context, portal *bridgev2.Portal, live *msteams.LiveMeeting) (*liveCall, error) {
+func (t *TeamsClient) showLiveMeeting(ctx context.Context, portal *bridgev2.Portal, roomID id.RoomID, live *msteams.LiveMeeting) (*liveCall, error) {
 	transport, err := t.Main.rtcTransport(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("find the LiveKit focus: %w", err)
 	}
-	if err := t.allowCallMembers(ctx, portal.MXID); err != nil {
+	if err := t.allowCallMembers(ctx, roomID); err != nil {
 		return nil, fmt.Errorf("allow call members: %w", err)
 	}
 	holder := live.Initiator
@@ -293,15 +305,15 @@ func (t *TeamsClient) showLiveMeeting(ctx context.Context, portal *bridgev2.Port
 			return nil, errors.New("bridge bot has no appservice intent")
 		}
 		intent, holder = bot.Matrix(), ""
-	} else if intent, err = t.callGhost(ctx, portal.MXID, holder); err != nil {
+	} else if intent, err = t.callGhost(ctx, roomID, holder); err != nil {
 		return nil, err
 	}
-	member, err := matrixrtc.Join(ctx, intent, portal.MXID, intent.UserID, ghostCallDevice, transport)
+	member, err := matrixrtc.Join(ctx, intent, roomID, intent.UserID, ghostCallDevice, transport)
 	if err != nil {
 		return nil, fmt.Errorf("join the call: %w", err)
 	}
 	notice := matrixrtc.NotificationContent(member.EventID, time.Now())
-	if _, err := intent.SendMessageEvent(ctx, portal.MXID, matrixrtc.NotificationEvent, notice); err != nil {
+	if _, err := t.sendCallEvent(ctx, intent, roomID, matrixrtc.NotificationEvent, notice); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to announce the call")
 	}
 	return &liveCall{member: member, meeting: live, threadID: teamsid.ParsePortalID(portal.ID), ghost: intent, holder: holder}, nil
@@ -312,12 +324,15 @@ func (t *TeamsClient) showLiveMeeting(ctx context.Context, portal *bridgev2.Port
 // meeting of a meeting chat, held by the bridge bot until it runs in Teams.
 // Bridging the user into it then starts it in Teams.
 func (t *TeamsClient) startCallFromMatrix(ctx context.Context, roomID id.RoomID) (*liveCall, error) {
-	portal, err := t.Main.br.GetPortalByMXID(ctx, roomID)
+	portal, err := t.Main.callPortal(ctx, roomID)
 	if err != nil || portal == nil {
 		return nil, err
 	}
 	threadID := teamsid.ParsePortalID(portal.ID)
 	if teamsid.Is1on1(threadID) || strings.HasSuffix(threadID, "@unq.gbl.spaces") {
+		if t.refuseEncryptedCall(ctx, roomID) {
+			return nil, nil
+		}
 		return t.startDirectCall(ctx, roomID, threadID)
 	}
 	if !strings.HasSuffix(threadID, "@thread.v2") {
@@ -326,6 +341,9 @@ func (t *TeamsClient) startCallFromMatrix(ctx context.Context, roomID id.RoomID)
 	chat, err := t.Client.GetChat(ctx, threadID)
 	if err != nil {
 		return nil, err
+	}
+	if (chat.LiveMeeting != nil || chat.Meeting != nil) && t.refuseEncryptedCall(ctx, roomID) {
+		return nil, nil
 	}
 	if chat.LiveMeeting != nil {
 		t.syncLiveMeeting(ctx, portal, chat.LiveMeeting)

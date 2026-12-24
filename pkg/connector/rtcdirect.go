@@ -124,7 +124,7 @@ func (t *TeamsClient) declineDirectCall(ctx context.Context, roomID id.RoomID) {
 		return
 	}
 	for _, intent := range t.bridgeMembers(ctx, roomID) {
-		if _, err := intent.SendMessageEvent(ctx, roomID, matrixrtc.DeclineEvent, matrixrtc.DeclineContent(ring.(id.EventID))); err != nil {
+		if _, err := t.sendCallEvent(ctx, intent, roomID, matrixrtc.DeclineEvent, matrixrtc.DeclineContent(ring.(id.EventID))); err != nil {
 			warnMatrix(zerolog.Ctx(ctx), err, "Failed to decline the call in Matrix")
 			zerolog.Ctx(ctx).Debug().Stringer("member", intent.UserID).Msg("The member that failed to decline the call in Matrix")
 		}
@@ -176,10 +176,15 @@ func (t *TeamsClient) ringIncomingCall(ctx context.Context, inc *msteams.Incomin
 	log := zerolog.Ctx(ctx).With().Str("call_id", inc.CallID).Logger()
 	log.Debug().Str("caller", inc.From).Msg("A Teams call comes in")
 	ctx = log.WithContext(ctx)
-	roomID := t.waitForPortalRoom(ctx, inc.ThreadID)
-	switch {
-	case roomID == "":
+	chatRoom := t.waitForPortalRoom(ctx, inc.ThreadID)
+	if chatRoom == "" {
 		log.Debug().Msg("The caller's chat has no room; not ringing in Matrix")
+		return
+	}
+	roomID, err := t.callRoom(ctx, chatRoom)
+	switch {
+	case err != nil:
+		warnMatrix(&log, err, "Failed to prepare the room for an incoming Teams call")
 		return
 	case t.showsCall(roomID):
 		log.Debug().Msg("The caller's room already shows a call; not ringing in Matrix")
@@ -196,6 +201,7 @@ func (t *TeamsClient) ringIncomingCall(ctx context.Context, inc *msteams.Incomin
 		return
 	}
 	log.Info().Stringer("room_id", roomID).Msg("Ringing an incoming Teams call in Matrix")
+	t.linkCallRoom(ctx, chatRoom, roomID, time.Time{})
 	select {
 	case <-ctx.Done():
 	case <-call.Ended():
@@ -246,7 +252,7 @@ func (t *TeamsClient) ringInRoom(ctx context.Context, roomID id.RoomID, inc *mst
 		return nil, errors.New("the room shows another call")
 	}
 	ring := matrixrtc.RingContent(member.EventID, time.Now(), t.UserLogin.UserMXID)
-	if _, err := intent.SendMessageEvent(ctx, roomID, matrixrtc.NotificationEvent, ring); err != nil {
+	if _, err := t.sendCallEvent(ctx, intent, roomID, matrixrtc.NotificationEvent, ring); err != nil {
 		warnMatrix(zerolog.Ctx(ctx), err, "Failed to ring the user")
 	}
 	return live, nil

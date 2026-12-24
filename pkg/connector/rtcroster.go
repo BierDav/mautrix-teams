@@ -333,7 +333,7 @@ func (t *TeamsClient) showLobby(bc *bridgedCall, waiting []msteams.Participant, 
 		}
 		text := fmt.Sprintf("%s is waiting in the lobby. React with %s to let them in or %s to turn them away.", cmp.Or(p.DisplayName, "Someone"), admitKey, denyKey)
 		content := &event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}}
-		resp, err := t.Main.br.Bot.SendMessage(ctx, bc.roomID, event.EventMessage, content, nil)
+		resp, err := t.sendCallNotice(ctx, bc.roomID, content)
 		if err != nil {
 			warnMatrix(zerolog.Ctx(ctx), err, "Failed to show who waits in the lobby")
 			continue
