@@ -280,6 +280,10 @@ encrypted chat, and says so.
 
 Raised hands and mute go both ways.
 
+If your client crashes, loses its network or is closed without hanging up, you
+leave the Teams call once nobody from Matrix has been in it for a minute.
+Reconnecting before that keeps the call going.
+
 In meetings, each Teams person's voice plays on their own tile in Element
 Call while they speak, so per-person volume and "mute for me" work. People
 talking at once share one tile: Teams sends one mixed stream.
