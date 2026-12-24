@@ -58,6 +58,8 @@ type TeamsConnector struct {
 	// one-to-one call's other side to decline: id.RoomID to id.EventID.
 	rings sync.Map
 
+	callRoomLock sync.Mutex
+
 	turnLock    sync.Mutex
 	turn        *teamsmedia.TURNServer
 	turnExpires time.Time

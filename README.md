@@ -255,8 +255,8 @@ same one Element Call itself needs:
    their memberships expire after 4 hours. Element Call's guide lists further
    Synapse settings its clients need (`msc3266_enabled`, `msc4222_enabled`,
    rate limits).
-5. **Clients.** Element Web with Element Call enabled, or Element X. Calls
-   work in unencrypted rooms only.
+5. **Clients.** Element Web with Element Call enabled, or Element X. The calls
+   of an encrypted chat run in a separate room, see below.
 6. **Network.** The bridge host needs outbound UDP to Microsoft's media relays
    and to the LiveKit server. `calls.stun_server` lets it learn its public
    address when it sits behind NAT.
@@ -269,6 +269,14 @@ CPU per stream. LiveKit must allow H.264: list `video/h264` next to
 at up to 720p and screen shares at up to 1080p unless its `media_quality`
 setting raises that. `calls.mirror_camera` sends
 cameras to Teams flipped left to right.
+
+Element Call encrypts calls in encrypted rooms, which the bridge can't undo. So
+the calls of an encrypted chat run in a room of their own, "Calls: <chat> (not
+encrypted)", which the bridge makes for the first one and keeps. The chat gets a
+link to it for each call and stays encrypted. Only you, the bridge and the
+call's participants are in that room, and only the bridge can write there. Start
+calls from Matrix there too: the bridge doesn't pass on a call started in the
+encrypted chat, and says so.
 
 Raised hands and mute go both ways.
 
@@ -317,7 +325,7 @@ Graph v1.0 description, regenerated with
 
 - **Calls**: one-to-one calls are experimental and ring in Matrix for work
   accounts only. Meeting video shows at most 9 Teams cameras
-  at a time. Calls in encrypted rooms aren't supported. The chat of a
+  at a time. Calls are never end-to-end encrypted. The chat of a
   meeting hosted by a personal account or another organisation isn't
   reachable for a guest, so only its call is bridged.
 - **Edits from Matrix** send the message's quote, pictures and files again,
