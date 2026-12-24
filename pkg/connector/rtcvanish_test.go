@@ -17,16 +17,34 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-teams/pkg/msteams"
 )
+
+// stateBot records the state events the bridge bot sends.
+type stateBot struct {
+	bridgev2.MatrixAPI
+	sent []string
+}
+
+func (b *stateBot) SendState(_ context.Context, roomID id.RoomID, evtType event.Type, stateKey string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
+	raw, err := json.Marshal(content)
+	b.sent = append(b.sent, fmt.Sprintf("%s %s %s %s", roomID, evtType.Type, stateKey, raw))
+	return &mautrix.RespSendEvent{}, err
+}
 
 // A Matrix user whose client crashed or lost its network sends no hang-up:
 // LiveKit's participant update is all the bridge gets.
@@ -66,7 +84,8 @@ func TestVanishedMatrixUserLeavesTheTeamsCall(t *testing.T) {
 				bc := newBridgedCall(context.Background())
 				bc.roomID, bc.matrixIdentity, bc.publisher = roomID, alice, lksdk.NewRoom(nil)
 				live := &liveCall{bridged: bc}
-				client := &TeamsClient{liveCalls: map[id.RoomID]*liveCall{roomID: live}}
+				bot := &stateBot{}
+				client := &TeamsClient{Main: &TeamsConnector{br: &bridgev2.Bridge{Bot: bot}}, liveCalls: map[id.RoomID]*liveCall{roomID: live}}
 				start, left := time.Now(), time.Duration(0)
 				bc.onClose(func() { left = time.Since(start) })
 				go client.holdBridgedCall(context.Background(), live, bc, &msteams.Call{})
@@ -90,6 +109,15 @@ func TestVanishedMatrixUserLeavesTheTeamsCall(t *testing.T) {
 				}
 				if gone := live.bridged == nil; gone != (c.ends != 0) {
 					t.Errorf("the room's call has no bridged user: %v", gone)
+				}
+				// Element Call joins with the same membership again, which is an
+				// event for the bridge only once the old one is gone.
+				var cleared []string
+				if c.ends != 0 {
+					cleared = []string{"!call:hs.example org.matrix.msc3401.call.member _@alice:hs.example_PHONE_m.call {}"}
+				}
+				if !slices.Equal(bot.sent, cleared) {
+					t.Errorf("state sent: %q, want %q", bot.sent, cleared)
 				}
 				bc.close()
 			})

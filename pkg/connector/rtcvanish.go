@@ -22,6 +22,11 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-teams/pkg/matrixrtc"
 )
 
 // vanishedGrace is how long a call goes on without anyone from Matrix in it.
@@ -68,4 +73,16 @@ func matrixUserIn(room *lksdk.Room) bool {
 		}
 	}
 	return false
+}
+
+// forgetMember empties the call membership a vanished client left behind.
+// Element Call sends the very same one when it joins again, and a homeserver
+// makes no event of state that is already set, so the bridge would miss the
+// user coming back until the membership expires.
+func (t *TeamsClient) forgetMember(ctx context.Context, bc *bridgedCall) {
+	device := strings.LastIndexByte(bc.matrixIdentity, ':')
+	key := matrixrtc.StateKey(id.UserID(bc.matrixIdentity[:device]), bc.matrixIdentity[device+1:])
+	if _, err := t.Main.br.Bot.SendState(ctx, bc.roomID, matrixrtc.MemberEvent, key, &event.Content{Raw: map[string]any{}}, time.Time{}); err != nil {
+		warnMatrix(zerolog.Ctx(ctx), err, "Failed to take a vanished user out of the call")
+	}
 }
