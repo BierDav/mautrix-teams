@@ -67,6 +67,7 @@ type callServer struct {
 	encrypted map[id.RoomID]bool
 	created   []map[string]any
 	sent      []roomEvent
+	names     []string
 	broken    bool
 }
 
@@ -97,6 +98,9 @@ func (s *callServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case action == "account":
 		answer(200, map[string]any{"user_id": r.URL.Query().Get("user_id")})
 	case action == "register":
+		answer(200, map[string]any{})
+	case action == "profile" && r.Method == http.MethodPut:
+		s.names = append(s.names, fmt.Sprint(body["displayname"]))
 		answer(200, map[string]any{})
 	case action == "createRoom":
 		s.created = append(s.created, body)

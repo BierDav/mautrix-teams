@@ -16,6 +16,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -266,11 +267,8 @@ func (t *TeamsClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*
 	}
 	info := &bridgev2.UserInfo{}
 	if user == nil {
-		name := t.Client.CachedDisplayName(mri)
-		if name == "" {
-			name = stripMRIPrefix(mri)
-		}
-		info.Name = ptr.Ptr(name)
+		// The cache is empty after a restart; a name learned before stays.
+		info.Name = ptr.Ptr(cmp.Or(t.Client.CachedDisplayName(mri), ghost.Name, stripMRIPrefix(mri)))
 	} else {
 		info.Name = ptr.Ptr(t.Main.Config.FormatDisplayname(user))
 		info.Identifiers = identifiersFor(user)
