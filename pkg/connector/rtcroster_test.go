@@ -125,6 +125,8 @@ func TestGuestKeepsTheirNameWhenLookedUpAgain(t *testing.T) {
 	cancel()
 	for _, c := range []struct{ has, cached, want string }{
 		{"Gary Guest", "", "Gary Guest"},
+		{"Gary Guest", "teamsvisitor:a897", "Gary Guest"},
+		{"Gary Guest", guest, "Gary Guest"},
 		{"", "", "teamsvisitor:a897"},
 		{"teamsvisitor:a897", "Guest", "Guest"},
 	} {
