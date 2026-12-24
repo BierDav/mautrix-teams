@@ -36,10 +36,11 @@ tests = ["pkg/connector/callroom_test.go"]
 
 [[patch]]
 id = "vanished-user"
-summary = "The bridge leaves the Teams call a minute after the last Matrix client vanished without hanging up"
+summary = "The bridge leaves the Teams call a minute after the last Matrix client vanished without hanging up, and notices when the user joins again"
 paths = [
   "README.md",
   "pkg/connector/rtcjoin.go",
+  "pkg/connector/rtcjoin_test.go",
   "pkg/connector/rtcvanish.go",
   "pkg/connector/rtcvanish_test.go",
 ]

@@ -231,6 +231,7 @@ func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *b
 	case <-vanished(bc.ctx, bc.publisher):
 		log.Info().Stringer("livekit_disconnect", bc.publisher.DisconnectReason()).Msg("Nobody from Matrix is left in the call, leaving Teams")
 		t.endBridgedCall(ctx, roomID, false)
+		t.forgetMember(ctx, bc)
 	case <-call.Ended():
 		log.Info().AnErr("reason", call.EndReason()).Msg("Teams ended the bridged call")
 		if live.direct != "" && live.incoming == nil {
