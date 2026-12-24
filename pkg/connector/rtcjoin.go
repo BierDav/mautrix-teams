@@ -219,8 +219,18 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 		return
 	}
 	log.Info().Msg("Bridged the Matrix user into the Teams meeting")
+	t.holdBridgedCall(ctx, live, bc, call)
+}
+
+// holdBridgedCall waits for the bridged call to end, and ends it in Matrix when
+// Teams ended it, or in Teams when nobody from Matrix is left in it.
+func (t *TeamsClient) holdBridgedCall(ctx context.Context, live *liveCall, bc *bridgedCall, call *msteams.Call) {
+	log, roomID := zerolog.Ctx(ctx), bc.roomID
 	select {
 	case <-bc.ctx.Done():
+	case <-vanished(bc.ctx, bc.publisher):
+		log.Info().Stringer("livekit_disconnect", bc.publisher.DisconnectReason()).Msg("Nobody from Matrix is left in the call, leaving Teams")
+		t.endBridgedCall(ctx, roomID, false)
 	case <-call.Ended():
 		log.Info().AnErr("reason", call.EndReason()).Msg("Teams ended the bridged call")
 		if live.direct != "" && live.incoming == nil {

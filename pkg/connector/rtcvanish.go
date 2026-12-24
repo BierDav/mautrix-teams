@@ -1,0 +1,71 @@
+// mautrix-teams - A Matrix-Microsoft Teams puppeting bridge.
+// Copyright (C) 2026 Sandwich
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package connector
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/livekit/protocol/livekit"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+)
+
+// vanishedGrace is how long a call goes on without anyone from Matrix in it.
+// Element Call's LiveKit client tries to reconnect for 44 s on average and 66 s
+// at most, counted from when it lost the connection. LiveKit drops it some 20 s
+// after that, which is when the grace starts. Reloading the page drops it at
+// once, and leaves the grace for loading Element and joining again.
+const vanishedGrace = time.Minute
+
+// vanished is closed once nobody from Matrix has been in the LiveKit room for
+// vanishedGrace. A client that crashes or loses its network sends no hang-up,
+// and its membership stays in the room for hours unless the homeserver
+// supports delayed events.
+func vanished(ctx context.Context, room *lksdk.Room) <-chan struct{} {
+	gone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for seen := time.Now(); time.Since(seen) < vanishedGrace; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			if matrixUserIn(room) {
+				seen = time.Now()
+			}
+		}
+		close(gone)
+	}()
+	return gone
+}
+
+// matrixUserIn tells whether anyone but the bridge's own call members, which
+// all share one device ID, is in the LiveKit room.
+func matrixUserIn(room *lksdk.Room) bool {
+	// Once its connection is lost for good, the room still lists who was in it.
+	if room.DisconnectReason() != livekit.DisconnectReason_UNKNOWN_REASON {
+		return false
+	}
+	for _, rp := range room.GetRemoteParticipants() {
+		if !strings.HasSuffix(rp.Identity(), ":"+ghostCallDevice) {
+			return true
+		}
+	}
+	return false
+}
