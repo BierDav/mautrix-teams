@@ -282,12 +282,10 @@ func (t *TeamsClient) followRoster(bc *bridgedCall, call *msteams.Call, live *li
 }
 
 func (t *TeamsClient) syncCallMembers(bc *bridgedCall, roster []msteams.Participant, holder string, members map[string]*callMember) {
+	// Who starts a meeting holds its call from before the roster names them.
+	t.renameFallbackGhost(context.WithoutCancel(bc.ctx), holder)
 	present := make(map[string]bool, len(roster))
 	for _, p := range roster {
-		if p.MRI == holder {
-			// Who starts a meeting holds its call from before the roster names them.
-			t.renameFallbackGhost(bc.ctx, p.MRI)
-		}
 		// Teams' recorder and transcript service join meetings as 28: bots.
 		if p.MRI == t.UserMRI || p.MRI == holder || strings.HasPrefix(p.MRI, "28:") {
 			continue

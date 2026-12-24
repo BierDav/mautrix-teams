@@ -55,5 +55,6 @@ paths = [
   "pkg/connector/chatinfo.go",
   "pkg/connector/rtcroster.go",
   "pkg/connector/rtcroster_test.go",
+  "pkg/msteams/client.go",
 ]
 tests = ["pkg/connector/rtcroster_test.go"]
