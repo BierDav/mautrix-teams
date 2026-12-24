@@ -222,8 +222,10 @@ func (c *Client) CachedDisplayName(mri string) string {
 	return c.cachedNames[mri]
 }
 
+// CacheDisplayName remembers a user's name, unless it is only their ID, which
+// Teams sends for people it can't name.
 func (c *Client) CacheDisplayName(mri, name string) {
-	if mri == "" || name == "" {
+	if mri == "" || name == "" || strings.TrimPrefix(name, "8:") == strings.TrimPrefix(mri, "8:") {
 		return
 	}
 	c.cachedNamesLock.Lock()

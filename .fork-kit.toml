@@ -46,3 +46,15 @@ paths = [
   "pkg/connector/rtcvanish_test.go",
 ]
 tests = ["pkg/connector/rtcvanish_test.go"]
+
+[[patch]]
+id = "meeting-starter-name"
+summary = "Whoever starts a meeting gets their name once Teams tells it, and a name once learned is never replaced by an ID"
+paths = [
+  "pkg/connector/callroom_test.go",
+  "pkg/connector/chatinfo.go",
+  "pkg/connector/rtcroster.go",
+  "pkg/connector/rtcroster_test.go",
+  "pkg/msteams/client.go",
+]
+tests = ["pkg/connector/rtcroster_test.go"]
