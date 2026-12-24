@@ -719,7 +719,7 @@ func (t *TeamsClient) convertLiveMessage(
 	if data.CallLog != nil || !isCallMessageType(data.MessageType) {
 		return t.convertIncomingMessage(ctx, portal, intent, data)
 	}
-	starter := t.callStarterName(ctx, portal.MXID, callNoticeVerb(data))
+	starter := t.callStarterName(ctx, t.Main.callRoomOf(ctx, portal.MXID), callNoticeVerb(data))
 	return t.callNotice(formatCallNotice(data, starter)), nil
 }
 

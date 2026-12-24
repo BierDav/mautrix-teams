@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -136,11 +135,11 @@ func (t *TeamsClient) showMeeting(ce *commands.Event, args []string) {
 		return
 	}
 	if chatRoom := t.liveMeetingRoom(meeting.Code); chatRoom != "" {
-		ce.Reply("This meeting runs in the room of its chat, %s. Join the call there; messages there reach the meeting chat.", chatRoom.URI().MatrixToURL())
+		ce.Reply("This meeting already runs in %s. Join the call there.", chatRoom.URI().MatrixToURL())
 		return
 	}
 	roomID := ce.RoomID
-	if roomID == ce.User.ManagementRoom {
+	if roomID == ce.User.ManagementRoom || t.Main.callsEncrypted(ce.Ctx, roomID) {
 		if roomID, err = t.meetingRoom(ce.Ctx, ce.User, meeting); err != nil {
 			ce.Reply("Couldn't create a room for the meeting: %v", err)
 			return
@@ -223,7 +222,7 @@ func (t *TeamsClient) calendarMeetingThread(ctx context.Context, code string) st
 func (t *TeamsClient) sendToMeetingChat(ce *commands.Event, threadID string) bool {
 	key := teamsid.MakePortalKey(threadID, t.UserLogin.ID, t.splitPortals())
 	if roomID := t.portalRoom(ce.Ctx, key); roomID != "" {
-		ce.Reply("This meeting's chat is bridged in %s. Start or join the call there; messages there reach the meeting chat.", roomID.URI().MatrixToURL())
+		ce.Reply("This meeting's chat is bridged in %s; messages there reach the meeting chat. Start or join the call %s.", roomID.URI().MatrixToURL(), t.callPlace(ce.Ctx, roomID))
 		return true
 	}
 	chat, err := t.Client.GetChat(ce.Ctx, threadID)
@@ -238,7 +237,7 @@ func (t *TeamsClient) sendToMeetingChat(ce *commands.Event, threadID string) boo
 		case <-time.After(500 * time.Millisecond):
 		}
 		if roomID := t.portalRoom(ce.Ctx, key); roomID != "" {
-			ce.Reply("This meeting's chat is now bridged in %s. Start or join the call there; messages there reach the meeting chat.", roomID.URI().MatrixToURL())
+			ce.Reply("This meeting's chat is now bridged in %s; messages there reach the meeting chat. Start or join the call %s.", roomID.URI().MatrixToURL(), t.callPlace(ce.Ctx, roomID))
 			return true
 		}
 	}
@@ -268,39 +267,7 @@ func (t *TeamsClient) queueMeetingChat(ctx context.Context, chat *msteams.Chat) 
 // this meeting by code, or a new one.
 func (t *TeamsClient) meetingRoom(ctx context.Context, user *bridgev2.User, meeting msteams.MeetingCode) (id.RoomID, error) {
 	key := database.Key("meeting_room:" + user.MXID.String() + ":" + meeting.Code)
-	roomID := id.RoomID(t.Main.br.DB.KV.Get(ctx, key))
-	if roomID == "" || t.Main.br.Bot.EnsureJoined(ctx, roomID) != nil || t.Main.br.Bot.EnsureInvited(ctx, roomID, user.MXID) != nil {
-		var err error
-		if roomID, err = t.createMeetingRoom(ctx, user, meeting); err != nil {
-			return "", err
-		}
-		t.Main.br.DB.KV.Set(ctx, key, roomID.String())
-	}
-	if puppet := user.DoublePuppet(ctx); puppet != nil {
-		if err := puppet.EnsureJoined(ctx, roomID); err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to join the meeting room as the user")
-		}
-	}
-	return roomID, nil
-}
-
-func (t *TeamsClient) createMeetingRoom(ctx context.Context, user *bridgev2.User, meeting msteams.MeetingCode) (id.RoomID, error) {
-	roomID, err := t.Main.br.Bot.CreateRoom(ctx, &mautrix.ReqCreateRoom{
-		Preset:             "private_chat",
-		Name:               "Teams meeting " + meeting.Code,
-		Invite:             []id.UserID{user.MXID},
-		PowerLevelOverride: &event.PowerLevelsEventContent{Events: map[string]int{matrixrtc.MemberEvent.Type: 0}},
-	})
-	if err != nil {
-		return "", err
-	}
-	// The bot holds the call; name its tile after the meeting rather than the
-	// bridge.
-	tile := &event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Teams meeting"}}
-	if _, err := t.Main.br.Bot.SendState(ctx, roomID, event.StateMember, t.Main.br.Bot.GetMXID().String(), tile, time.Time{}); err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to name the bridge bot after the meeting")
-	}
-	return roomID, nil
+	return t.keptCallRoom(ctx, user, key, "Teams meeting "+meeting.Code)
 }
 
 // showCodeMeeting shows a meeting joined by code as a call held by the bridge
@@ -333,7 +300,7 @@ func (t *TeamsClient) showCodeMeeting(ctx context.Context, roomID id.RoomID, mee
 	if err != nil {
 		return err
 	}
-	if _, err := ghost.SendMessageEvent(ctx, roomID, matrixrtc.NotificationEvent, matrixrtc.NotificationContent(member.EventID, time.Now())); err != nil {
+	if _, err := t.sendCallEvent(ctx, ghost, roomID, matrixrtc.NotificationEvent, matrixrtc.NotificationContent(member.EventID, time.Now())); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to announce the call")
 	}
 	call := &liveCall{member: member, code: &meeting, ghost: ghost, expires: time.Now().Add(codeMeetingIdle)}
@@ -396,7 +363,7 @@ func (t *TeamsClient) pointToMeetingChat(ctx context.Context, roomID id.RoomID, 
 		owner.queueMeetingChat(ctx, chat)
 	}
 	content := &event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}}
-	if _, err := t.Main.br.Bot.SendMessage(ctx, roomID, event.EventMessage, content, nil); err != nil {
+	if _, err := t.sendCallNotice(ctx, roomID, content); err != nil {
 		log.Warn().Err(err).Msg("Failed to point to the meeting chat")
 		return
 	}

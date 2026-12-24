@@ -1,6 +1,6 @@
 # fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
 # upstream's latest release through one sync pull request.
-# The fork carries only its container build; the source is upstream's.
+# The fork carries its container build and the patches listed below.
 # The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
 # holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
 
@@ -15,3 +15,21 @@ branch = "docker"
 id = "container-build"
 summary = "Multi-architecture container image published to ghcr.io/bierdav/mautrix-teams"
 paths = ["Dockerfile.custom", ".github/workflows/custom-release.yml", ".github/workflows/fork-kit.yml"]
+
+[[patch]]
+id = "call-rooms"
+summary = "Calls of encrypted chats run in a separate unencrypted room, and encrypted audio never reaches Teams"
+paths = [
+  "README.md",
+  "pkg/connector/callroom.go",
+  "pkg/connector/callroom_test.go",
+  "pkg/connector/chatinfo.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/handleteams.go",
+  "pkg/connector/joinmeeting.go",
+  "pkg/connector/rtc.go",
+  "pkg/connector/rtcdirect.go",
+  "pkg/connector/rtcjoin.go",
+  "pkg/connector/rtcroster.go",
+]
+tests = ["pkg/connector/callroom_test.go"]
