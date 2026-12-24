@@ -71,6 +71,9 @@ type bridgedCall struct {
 	lock    sync.Mutex
 	closed  bool
 	cleanup []func()
+
+	// Ends the call when the Matrix user's tracks turn out to be encrypted.
+	refuse func()
 }
 
 func newBridgedCall(ctx context.Context) *bridgedCall {
@@ -150,7 +153,7 @@ func (tc *TeamsConnector) callClient(ctx context.Context, user *bridgev2.User, r
 			return t
 		}
 	}
-	portal, err := tc.br.GetPortalByMXID(ctx, roomID)
+	portal, err := tc.callPortal(ctx, roomID)
 	if err != nil || portal == nil {
 		return nil
 	}
@@ -181,6 +184,8 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 			log.Debug().Msg("Matrix user joined a call in a room without a Teams meeting")
 			return
 		}
+	} else if t.bridgedAs(roomID, "") && t.refuseEncryptedCall(ctx, roomID) { // "" matches only a call nobody is bridged into
+		return
 	}
 	identity := string(userID) + ":" + device
 	t.liveCallsLock.Lock()
@@ -194,6 +199,10 @@ func (t *TeamsClient) startBridgedCall(ctx context.Context, roomID id.RoomID, us
 	}
 	bc := newBridgedCall(ctx)
 	bc.roomID, bc.matrixIdentity, bc.memberEvent = roomID, identity, memberEvent
+	bc.refuse = sync.OnceFunc(func() {
+		go t.endBridgedCall(ctx, roomID, true)
+		go t.tellEncrypted(ctx, roomID)
+	})
 	live.bridged = bc
 	t.liveCallsLock.Unlock()
 
@@ -402,6 +411,9 @@ func (bc *bridgedCall) subscribeMatrixUser() {
 }
 
 func (bc *bridgedCall) subscribe(pub *lksdk.RemoteTrackPublication) {
+	if bc.refuseTrack(pub.TrackInfo()) {
+		return
+	}
 	if err := pub.SetSubscribed(true); err != nil {
 		zerolog.Ctx(bc.ctx).Warn().Err(err).Str("track", pub.Name()).Msg("Failed to subscribe to the Matrix user's track")
 	}
