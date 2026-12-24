@@ -28,6 +28,7 @@ import (
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -140,46 +141,82 @@ func TestVanishedMatrixUserLeavesTheTeamsCall(t *testing.T) {
 
 // A client that lost LiveKit but is still open sends its membership again when
 // the bridge empties it. Joining Teams for it would show the user coming and
-// going there every minute.
+// going there every minute, and waiting for good would keep the room's call
+// from ending and the next one from ringing.
 func TestTeamsWaitsForTheMatrixUser(t *testing.T) {
-	arrive := func(room *lksdk.Room, identity string) {
-		room.OnParticipantUpdate([]*livekit.ParticipantInfo{{Sid: "PA_" + identity, Identity: identity, State: livekit.ParticipantInfo_ACTIVE}})
+	const (
+		alice  = "@alice:hs.example:PHONE"
+		laptop = "@alice:hs.example:LAPTOP"
+	)
+	arrives := func(identity string) func(*lksdk.Room, chan struct{}, context.CancelFunc) {
+		return func(room *lksdk.Room, _ chan struct{}, _ context.CancelFunc) {
+			room.OnParticipantUpdate([]*livekit.ParticipantInfo{{Sid: "PA_" + identity, Identity: identity, State: livekit.ParticipantInfo_ACTIVE}})
+		}
 	}
 	for name, c := range map[string]struct {
-		then func(room *lksdk.Room, leave context.CancelFunc)
+		then func(room *lksdk.Room, callerGaveUp chan struct{}, leave context.CancelFunc)
 		ok   bool
+		// How long the bridge waits when that happens after half the grace.
+		waits time.Duration
 	}{
-		"they arrive":  {func(room *lksdk.Room, _ context.CancelFunc) { arrive(room, "@alice:hs.example:PHONE") }, true},
-		"they hang up": {func(_ *lksdk.Room, leave context.CancelFunc) { leave() }, false},
-		"the bridge loses LiveKit": {func(room *lksdk.Room, _ context.CancelFunc) {
+		"they arrive":               {arrives(alice), true, vanishedGrace / 2},
+		"only another device does":  {arrives(laptop), false, vanishedGrace},
+		"only the bridge's own do":  {arrives("@teamsbot:hs.example:" + ghostCallDevice), false, vanishedGrace},
+		"nothing happens":           {func(*lksdk.Room, chan struct{}, context.CancelFunc) {}, false, vanishedGrace},
+		"they hang up":              {func(_ *lksdk.Room, _ chan struct{}, leave context.CancelFunc) { leave() }, false, vanishedGrace / 2},
+		"the Teams caller gives up": {func(_ *lksdk.Room, gaveUp chan struct{}, _ context.CancelFunc) { close(gaveUp) }, false, vanishedGrace / 2},
+		"the bridge loses LiveKit": {func(room *lksdk.Room, _ chan struct{}, _ context.CancelFunc) {
 			room.OnDisconnected(livekit.DisconnectReason_SIGNAL_CLOSE)
-		}, false},
+		}, false, vanishedGrace / 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				room := lksdk.NewRoom(nil)
-				arrive(room, "@teamsbot:hs.example:"+ghostCallDevice)
 				ctx, leave := context.WithCancel(context.Background())
 				defer leave()
-				done := make(chan error, 1)
-				go func() { done <- waitForMatrixUser(ctx, room) }()
-				time.Sleep(4 * time.Hour)
-				select {
-				case err := <-done:
-					t.Fatalf("Teams didn't wait for the Matrix user: %v", err)
-				default:
+				room, gaveUp := lksdk.NewRoom(nil), make(chan struct{})
+				start := time.Now()
+				time.AfterFunc(vanishedGrace/2, func() { c.then(room, gaveUp, leave) })
+				err := waitForMatrixUser(ctx, room, alice, gaveUp)
+				if (err == nil) != c.ok {
+					t.Errorf("waiting ended with %v", err)
 				}
-				c.then(room, leave)
-				time.Sleep(time.Second)
-				select {
-				case err := <-done:
-					if (err == nil) != c.ok {
-						t.Errorf("waiting ended with %v", err)
-					}
-				default:
-					t.Error("still waiting")
+				if waited := time.Since(start); (waited - c.waits).Abs() > time.Second {
+					t.Errorf("waited %s, want %s", waited, c.waits)
 				}
 			})
+		})
+	}
+}
+
+// Someone whose laptop is still open without LiveKit joins on their phone.
+func TestAnotherDeviceTakesOverAWaitingCall(t *testing.T) {
+	for name, c := range map[string]struct {
+		device    string
+		arrived   bool
+		takesOver bool
+	}{
+		"the first device never arrived":  {"PHONE", false, true},
+		"the first device is in the call": {"PHONE", true, false},
+		"the same device joins again":     {"LAPTOP", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newCallServer(t, false)
+			client := callBridge(t, s, t.TempDir(), false, "8:orgid:owner")[0]
+			// The phone gets no further than asking for LiveKit.
+			client.Main.transport.ServiceURL = s.url
+			laptop := newBridgedCall(context.Background())
+			defer laptop.close()
+			laptop.roomID, laptop.matrixIdentity = callChat, string(callOwner)+":LAPTOP"
+			laptop.arrived.Store(c.arrived)
+			live := &liveCall{bridged: laptop, ghost: client.Main.br.Bot.(*matrix.ASIntent).Matrix()}
+			client.liveCalls = map[id.RoomID]*liveCall{callChat: live}
+			client.startBridgedCall(context.Background(), callChat, callOwner, c.device, "$again")
+			if tookOver := laptop.ctx.Err() != nil; tookOver != c.takesOver {
+				t.Errorf("the new membership took the call over: %v", tookOver)
+			}
+			if !c.takesOver && live.bridged != laptop {
+				t.Error("the call is no longer bridged for the first device")
+			}
 		})
 	}
 }
