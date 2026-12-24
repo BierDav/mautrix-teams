@@ -213,6 +213,7 @@ var matrixWarnings = []struct{ file, msg string }{
 	{"rtchand.go", "Failed to show a raised hand from Teams"},
 	{"rtchand.go", "Failed to lower a raised hand from Teams"},
 	{"rtcjoin.go", "Failed to take down the call"},
+	{"rtcvanish.go", "Failed to take a vanished user out of the call"},
 }
 
 func TestMatrixFailuresWarnThroughWarnMatrix(t *testing.T) {
