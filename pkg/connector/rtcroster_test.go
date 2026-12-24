@@ -27,10 +27,12 @@ import (
 	"github.com/pion/rtp"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-teams/pkg/msteams"
+	"go.mau.fi/mautrix-teams/pkg/teamsid"
 )
 
 type sentEvent struct {
@@ -66,6 +68,71 @@ func TestLobbyNoticeOffersReactions(t *testing.T) {
 	tc.showLobby(bc, nil, true, lobby)
 	if redaction, _ := bot.sent[len(bot.sent)-1].content.(*event.RedactionEventContent); redaction == nil || redaction.Redacts != "$1" || len(bc.lobbyNotices) != 0 {
 		t.Errorf("after the lobby emptied: sent %+v, notices %v", bot.sent, bc.lobbyNotices)
+	}
+}
+
+// Whoever starts a meeting holds its call before the bridge has seen the
+// roster, which is where Teams names guests.
+func TestMeetingStarterGetsTheirName(t *testing.T) {
+	const starter = "8:teamsvisitor:a897"
+	for name, c := range map[string]struct{ ghost, roster, want string }{
+		"named after their id":         {"teamsvisitor:a897", "Guest", "Guest"},
+		"already has a name":           {"Gary Guest", "Guest", "Gary Guest"},
+		"has a name, the roster none":  {"Gary Guest", "", "Gary Guest"},
+		"has a name, the roster an id": {"Gary Guest", "teamsvisitor:a897", "Gary Guest"},
+		"nobody knows their name":      {"teamsvisitor:a897", "", "teamsvisitor:a897"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newCallServer(t, false)
+			client := callBridge(t, s, t.TempDir(), false, "8:orgid:owner")[0]
+			br, ctx := client.Main.br, context.Background()
+			ghostID := teamsid.MakeUserID(starter)
+			if err := br.DB.Ghost.Insert(ctx, &database.Ghost{BridgeID: br.ID, ID: ghostID, Name: c.ghost, NameSet: true, AvatarSet: true}); err != nil {
+				t.Fatal(err)
+			}
+			client.Client.CacheDisplayName(starter, c.roster)
+			bc := newBridgedCall(ctx)
+			defer bc.close()
+			members := map[string]*callMember{}
+			for range 2 {
+				client.syncCallMembers(bc, []msteams.Participant{{MRI: starter, DisplayName: c.roster}}, starter, members)
+			}
+			ghost, err := br.GetExistingGhostByID(ctx, ghostID)
+			if err != nil || ghost.Name != c.want {
+				t.Errorf("the starter is named %q, want %q (%v)", ghost.Name, c.want, err)
+			}
+			var renamed []string
+			if c.want != c.ghost {
+				renamed = []string{c.want}
+			}
+			if !slices.Equal(s.names, renamed) {
+				t.Errorf("names set in Matrix: %q, want %q", s.names, renamed)
+			}
+			if len(members) != 0 {
+				t.Error("the starter shows up twice in the call")
+			}
+		})
+	}
+}
+
+// Setting a name or picture in Matrix that failed is tried again, with what the
+// bridge finds out anew: after a restart, that is nothing about a guest.
+func TestGuestKeepsTheirNameWhenLookedUpAgain(t *testing.T) {
+	const guest = "8:teamsvisitor:a897"
+	client := callBridge(t, newCallServer(t, false), t.TempDir(), false, "8:orgid:owner")[0]
+	// Canceled, so that nobody asks Teams for a picture.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []struct{ has, cached, want string }{
+		{"Gary Guest", "", "Gary Guest"},
+		{"", "", "teamsvisitor:a897"},
+		{"teamsvisitor:a897", "Guest", "Guest"},
+	} {
+		client.Client.CacheDisplayName(guest, c.cached)
+		info, err := client.GetUserInfo(ctx, &bridgev2.Ghost{Ghost: &database.Ghost{ID: teamsid.MakeUserID(guest), Name: c.has}})
+		if err != nil || *info.Name != c.want {
+			t.Errorf("a guest named %q, now known as %q, becomes %q, want %q (%v)", c.has, c.cached, *info.Name, c.want, err)
+		}
 	}
 }
 
